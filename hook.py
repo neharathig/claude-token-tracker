@@ -143,34 +143,37 @@ def main():
     except Exception:
         state = {}
 
-    file_cache      = {k: v for k, v in state.get("file_cache", {}).items() if os.path.exists(k)}
-    now             = datetime.now(timezone.utc)
-    all_rows, new_cache = scan_all(file_cache)
-    windows         = bucket(all_rows, now)
-    limit_h5        = int(config.get("limit_h5", 3_454_000))
-
-    pct_h5 = windows['h5'] / limit_h5 * 100 if limit_h5 else 0
-    log(f"5h={windows['h5']:,}  limit={limit_h5:,}  pct={pct_h5:.1f}%  24h={windows['h24']:,}")
-
-    new_state = {
-        **state,
-        "tokens_used":  windows["h5"],
-        "tokens_left":  max(0, limit_h5 - windows["h5"]),
-        "last_updated": now.isoformat(),
-        "total_budget": limit_h5,
-        "windows":      windows,
-        "file_cache":   new_cache,
-        "current_session": session_id,
-    }
-    fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(new_state, f, indent=2)
-        os.replace(tmp, STATE_FILE)
+        file_cache      = {k: v for k, v in state.get("file_cache", {}).items() if os.path.exists(k)}
+        now             = datetime.now(timezone.utc)
+        all_rows, new_cache = scan_all(file_cache)
+        windows         = bucket(all_rows, now)
+        limit_h5        = int(config.get("limit_h5", 3_454_000))
+
+        pct_h5 = windows['h5'] / limit_h5 * 100 if limit_h5 else 0
+        log(f"5h={windows['h5']:,}  limit={limit_h5:,}  pct={pct_h5:.1f}%  24h={windows['h24']:,}")
+
+        new_state = {
+            **state,
+            "tokens_used":  windows["h5"],
+            "tokens_left":  max(0, limit_h5 - windows["h5"]),
+            "last_updated": now.isoformat(),
+            "total_budget": limit_h5,
+            "windows":      windows,
+            "file_cache":   new_cache,
+            "current_session": session_id,
+        }
+        fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(new_state, f, indent=2)
+            os.replace(tmp, STATE_FILE)
+        except Exception as e:
+            try: os.unlink(tmp)
+            except: pass
+            log(f"ERROR writing state: {e}")
     except Exception as e:
-        try: os.unlink(tmp)
-        except: pass
-        log(f"ERROR writing state: {e}")
+        log(f"ERROR in main scan: {e}")
 
 if __name__ == "__main__":
     main()
