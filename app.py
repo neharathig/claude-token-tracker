@@ -98,7 +98,7 @@ def _make_ring_appkit(pct, warn_at, stop_at):
     lw = outer_r * 0.22
     r  = outer_r - lw / 2.0
 
-    # White below warning threshold, warm at warning threshold, red at stop threshold
+    # White below warning threshold, warm yellow at warning threshold, red at stop threshold
     if pct < warn_at:
         fg    = NSColor.colorWithWhite_alpha_(1.0, 0.85)
         track = NSColor.colorWithWhite_alpha_(1.0, 0.15)
@@ -146,7 +146,7 @@ def _make_ring_pil(pct, warn_at, stop_at):
     lw = max(1, int(outer_r * 0.22))
     r  = outer_r - lw / 2
 
-    # White → warm → red matching warning/stop thresholds
+    # White → warm yellow → red matching warning/stop thresholds
     if pct < warn_at:
         fg, track = (255,255,255,220), (255,255,255,38)
     elif pct >= stop_at:
