@@ -35,7 +35,7 @@ I kept hitting Claude Code rate limits mid-session with no warning — Claude wo
 
 ## What it does
 
-- **Menu bar ring icon** — fills as you consume your 5-hour token budget. White when safe, warm yellow at your warning threshold, red when over your stop threshold.
+- **Menu bar ring icon** — fills as you consume your 5-hour token budget. White when safe, warm at your warning threshold, red when over your stop threshold.
 - **Live percentages** — reads official rate-limit data directly from Claude Code's status feed on every prompt, so the number is always current.
 - **Web dashboard** at `http://localhost:8765` — shows all four windows (5h, 24h, 7d, 30d) with used / limit counts, a reset countdown for the 5-hour window, and the day number within your 7-day billing cycle.
 - **Auto-calibrating limits** — the 7-day, 24-hour, and 30-day limits are back-calculated from Anthropic's official percentage and your actual token counts, so they stay accurate without manual configuration.
@@ -144,8 +144,8 @@ Open **http://localhost:8765** or click **⚡ Open Dashboard** in the menu bar.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `warn_at` | `50` | % at which the icon turns yellow and a notification fires |
-| `stop_at` | `60` | % at which the icon turns red and a second notification fires |
+| `warn_at` | `50` | warning threshold — icon turns warm and a notification fires |
+| `stop_at` | `60` | stop threshold — icon turns red and a second notification fires |
 | `limit_h5` | auto-calibrated | Your 5-hour token limit — set this once from `/usage` in Claude Code |
 | `limit_h24` | auto-computed | Derived as `limit_d7 ÷ 7` |
 | `limit_d7` | auto-computed | Back-calculated from official 7d % × actual token count |
