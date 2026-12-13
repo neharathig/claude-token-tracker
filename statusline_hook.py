@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""
+statusLine hook — writes official rate-limit % to rate_state.json ONLY.
+Never touches state.json (written by hook.py) — eliminates the race condition
+where both scripts read-modify-write the same file simultaneously.
+"""
+import json, sys, os, tempfile
+from datetime import datetime, timezone
+
+BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
+RATE_FILE  = os.path.join(BASE_DIR, "rate_state.json")   # this script owns this file
+STATE_FILE = os.path.join(BASE_DIR, "state.json")         # read-only here (token windows)
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        return
+
+    rl  = data.get("rate_limits") or {}
+    fh  = rl.get("five_hour") or {}
+    sd  = rl.get("seven_day") or {}
+
+    official_pct        = fh.get("used_percentage")
+    resets_at           = fh.get("resets_at")
+    seven_day_pct       = sd.get("used_percentage")
+    seven_day_resets_at = sd.get("resets_at")
+    cw            = data.get("context_window") or {}
+    ctx_pct       = cw.get("used_percentage")
+
+    if official_pct is None:
+        # Claude Code isn't sending rate-limit data — mark file stale so the
+        # dashboard can show "no data" instead of showing old numbers forever.
+        stale = {"stale": True, "updated_at": datetime.now(timezone.utc).isoformat()}
+        fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(stale, f)
+            os.replace(tmp, RATE_FILE)
+        except Exception:
+            try: os.unlink(tmp)
+            except: pass
+        return
+
+    rate = {
+        "official_pct":        float(official_pct),
+        "resets_at":           resets_at,
+        "ctx_pct":             float(ctx_pct) if ctx_pct is not None else None,
+        "updated_at":          datetime.now(timezone.utc).isoformat(),
+    }
+    if seven_day_pct is not None:
+        rate["seven_day_pct"] = float(seven_day_pct)
+    if seven_day_resets_at is not None:
+        rate["seven_day_resets_at"] = seven_day_resets_at
+
+    # Read token windows from state.json (read-only)
+    try:
+        with open(STATE_FILE) as f:
+            windows = json.load(f).get("windows", {})
+    except Exception:
+        windows = {}
+
+    tokens_h5  = windows.get("h5",  0)
+    tokens_d7  = windows.get("d7",  0)
+    tokens_h24 = windows.get("h24", 0)
+    tokens_d30 = windows.get("d30", 0)
+    s7pct      = rate.get("seven_day_pct")
+
+    # Back-calculate limits from official % + actual token counts.
+    # limit_h5 is intentionally excluded: the 5h window resets at a fixed time, so the
+    # JSONL rolling-window token count and official_pct refer to different windows unless
+    # the scan happened at the exact reset moment — causing wildly inflated values.
+    # Keep limit_h5 as the user-calibrated value in config.json.
+    # The 7d window is long enough that a few hours of JSONL staleness is negligible.
+    computed = {}
+    if s7pct and s7pct > 2 and tokens_d7 > 0:
+        limit_d7  = round(tokens_d7 / (s7pct / 100))
+        limit_h24 = round(limit_d7 / 7)
+        limit_d30 = round(limit_d7 * 30 / 7)   # 4 weeks + 2 days = 30/7 × 7d limit
+        computed["limit_d7"]  = limit_d7
+        computed["limit_h24"] = limit_h24
+        computed["limit_d30"] = limit_d30
+        # Est % for 24h and 30d windows
+        if limit_h24 > 0:
+            rate["h24_est_pct"] = round(min(100, tokens_h24 / limit_h24 * 100), 1)
+        if limit_d30 > 0:
+            rate["d30_est_pct"] = round(min(100, tokens_d30 / limit_d30 * 100), 1)
+
+    # Auto-update config.json with computed limits so the dashboard stays accurate
+    if computed:
+        CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+        try:
+            with open(CONFIG_FILE) as f:
+                config = json.load(f)
+        except Exception:
+            config = {}
+        config.update(computed)
+        fd2, tmp2 = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
+        try:
+            with os.fdopen(fd2, "w") as f:
+                json.dump(config, f, indent=2)
+            os.replace(tmp2, CONFIG_FILE)
+        except Exception:
+            try: os.unlink(tmp2)
+            except: pass
+
+    # Atomic write to rate_state.json
+    fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(rate, f, indent=2)
+        os.replace(tmp, RATE_FILE)
+    except Exception:
+        try: os.unlink(tmp)
+        except: pass
+
+if __name__ == "__main__":
+    main()

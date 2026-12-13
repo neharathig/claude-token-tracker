@@ -1,0 +1,26 @@
+# User settings — contains personal thresholds and limits
+config.json
+
+# Runtime state — contain session IDs, token history, personal usage data
+state.json
+rate_state.json
+hook_debug.log
+
+# Hook captures — raw JSON from Claude Code hooks
+hook_captures/
+
+# Temp files from atomic writes
+*.tmp
+
+# Icon ping-pong slots (regenerated at runtime by Pillow)
+_icon_a.png
+_icon_b.png
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS
+.DS_Store
