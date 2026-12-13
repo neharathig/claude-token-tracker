@@ -4,6 +4,8 @@ A macOS menu bar app that tracks your Claude Code token usage in real time — w
 
 ![Safe](https://img.shields.io/badge/status-safe-3fb950) ![Warning](https://img.shields.io/badge/status-warning-d29922) ![Danger](https://img.shields.io/badge/status-danger-f85149)
 
+![Ring states](ring_preview.png)
+
 ![Dashboard screenshot](screenshot.png)
 
 ---
