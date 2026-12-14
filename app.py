@@ -626,7 +626,7 @@ class TrackerApp(rumps.App):
         self.icon        = None
         self.template    = True
         self._start_server()
-        rumps.Timer(self._tick, 10).start()
+        rumps.Timer(self._tick, 3).start()
         rumps.Timer(self._pulse_tick, 1.5).start()
         self._tick(None)
 
@@ -644,6 +644,12 @@ class TrackerApp(rumps.App):
         # Falls back to token-counting when statusLine data isn't present yet
         # (first message of session, or non-Pro plan without rate_limits).
         official_pct = state.get("official_pct")
+        resets_at    = state.get("resets_at")
+        # If the 5-hour window has already reset, the saved official_pct is stale —
+        # discard it so the app doesn't show yesterday's high number at session start.
+        if resets_at and official_pct is not None:
+            if datetime.now(timezone.utc).timestamp() > resets_at:
+                official_pct = None
         if official_pct is not None and official_pct > 0:
             pct  = min(100.0, float(official_pct))
             total = 100          # denominator is irrelevant — we have the % directly

@@ -232,6 +232,9 @@ Every other limit is back-calculated from Anthropic's official percentage and yo
 **`official_pct > 0` fallback**
 At the start of a fresh 5-hour window, Anthropic reports 0.0%. If taken at face value, the UI would show 0% even when JSONL counts show real usage. The app treats `official_pct == 0` as "not yet available" and falls back to the calculated percentage — avoiding a misleading blank display.
 
+**Stale `official_pct` at session start**
+`rate_state.json` persists across sessions. If the 5-hour window has reset since the last session (i.e., `now > resets_at`), the saved `official_pct` is from the old window and would show an incorrectly high number. The app discards it and falls back to the JSONL token count until the first hook fires with fresh data.
+
 ---
 
 ## License
