@@ -29,8 +29,20 @@ def main():
     ctx_pct       = cw.get("used_percentage")
 
     if official_pct is None:
-        # Claude Code isn't sending rate-limit data — mark file stale so the
-        # dashboard can show "no data" instead of showing old numbers forever.
+        # No rate-limit data in this call — only mark stale if existing data is
+        # older than 10 minutes, so frequent no-data calls don't overwrite fresh
+        # data written by the claude -p /usage hook.
+        try:
+            with open(RATE_FILE) as f:
+                existing = json.load(f)
+            updated_at = existing.get("updated_at")
+            if updated_at:
+                from datetime import timezone as _tz
+                age = (datetime.now(_tz.utc) - datetime.fromisoformat(updated_at)).total_seconds()
+                if age < 600:  # keep existing data if fresher than 10 minutes
+                    return
+        except Exception:
+            pass
         stale = {"stale": True, "updated_at": datetime.now(timezone.utc).isoformat()}
         fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
         try:
