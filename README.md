@@ -38,6 +38,7 @@ I kept hitting Claude Code rate limits mid-session with no warning — Claude wo
 - **Menu bar ring icon** — fills as you consume your 5-hour token budget. White when safe, warm yellow at your warning threshold, red when over your stop threshold.
 - **Live percentages** — reads official rate-limit data directly from Claude Code's status feed on every prompt, so the number is always current.
 - **Web dashboard** at `http://localhost:8765` — shows all four windows (5h, 24h, 7d, 30d) with used / limit counts, a reset countdown for the 5-hour window, and the day number within your 7-day billing cycle.
+- **7-day graphs** — two side-by-side charts: a daily usage curve showing how heavy each individual day was, and a cumulative burn curve that climbs toward the 7-day limit so you can see your burn pace at a glance. Hover either chart for per-day details.
 - **Auto-calibrating limits** — the 7-day, 24-hour, and 30-day limits are back-calculated from Anthropic's official percentage and your actual token counts, so they stay accurate without manual configuration.
 - **Threshold alerts** — macOS notifications + sound when you cross your warning or stop thresholds.
 
@@ -122,7 +123,7 @@ app.py  ──► merges both files ──► menu bar + dashboard
 | File | Trigger | Writes | Contains |
 |------|---------|--------|----------|
 | `statusline_hook.py` | Every prompt (statusLine) | `rate_state.json` | Official 5h %, 7d %, reset timestamps, computed limits |
-| `hook.py` | Every Stop event | `state.json` | Rolling token counts for all 4 windows, file parse cache |
+| `hook.py` | Every Stop event | `state.json` | Rolling token counts for all 4 windows, per-day buckets for 7-day graphs, file parse cache |
 | `app.py` | Runs continuously | — | Menu bar icon, web dashboard on port 8765 |
 
 ---
@@ -135,6 +136,8 @@ Open **http://localhost:8765** or click **⚡ Open Dashboard** in the menu bar.
 |---------|--------------|
 | Primary card | 5-hour usage %, token count, reset countdown, status badge |
 | All Windows | 5h · 24h · 7d · 30d bars with used / limit and sub-labels (reset time, day number) |
+| Daily Usage graph | Smooth area curve — each day's token count for the past 7 days; hover for per-day breakdown |
+| 7-Day Burn graph | Cumulative line curve climbing toward the 7-day limit; y-axis shows 0–100% of budget; hover for running total |
 | Thresholds | Sliders to set your warning and stop percentages |
 | Window Limits | Auto-populated from Anthropic's data; override manually if needed |
 

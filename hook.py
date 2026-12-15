@@ -153,6 +153,15 @@ def main():
         pct_h5 = windows['h5'] / limit_h5 * 100 if limit_h5 else 0
         log(f"5h={windows['h5']:,}  limit={limit_h5:,}  pct={pct_h5:.1f}%  24h={windows['h24']:,}")
 
+        daily = {}
+        for i in range(7):
+            day = (now - timedelta(days=6-i)).strftime("%Y-%m-%d")
+            daily[day] = 0
+        for ts, tok in all_rows:
+            day = ts.strftime("%Y-%m-%d")
+            if day in daily:
+                daily[day] += tok
+
         new_state = {
             **state,
             "tokens_used":  windows["h5"],
@@ -160,6 +169,7 @@ def main():
             "last_updated": now.isoformat(),
             "total_budget": limit_h5,
             "windows":      windows,
+            "daily_buckets": daily,
             "file_cache":   new_cache,
             "current_session": session_id,
         }

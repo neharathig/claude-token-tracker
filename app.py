@@ -300,6 +300,19 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
 .save-msg{text-align:center;font-size:.75rem;height:18px;margin-top:5px;color:#3fb950}
 .refresh-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#3fb950;margin-right:5px;animation:pulse 2s infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+
+/* dual graph cards */
+.two-graphs{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:20px}
+.graph-card{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:16px}
+.gc-label{font-size:.62rem;font-weight:600;color:#8b949e;text-transform:uppercase;letter-spacing:.07em;margin-bottom:3px}
+.gc-val{font-size:1.4rem;font-weight:800;line-height:1;margin-bottom:1px}
+.gc-sub{font-size:.6rem;color:#8b949e;margin-bottom:10px}
+.gc-callout{font-size:.62rem;min-height:20px;margin-bottom:7px;transition:opacity .15s;line-height:1.4}
+.g-svg{width:100%;display:block;overflow:visible;cursor:crosshair}
+.g-xlabels{display:grid;grid-template-columns:repeat(7,1fr);margin-top:5px}
+.g-xlabels span{font-size:.5rem;color:#484f58;text-align:center;line-height:1.3}
+.g-xlabels span.g-hl{color:#e6edf3;font-weight:700}
+.g-xlabels span.g-today{color:#58a6ff;font-weight:700}
 </style>
 </head>
 <body>
@@ -357,6 +370,32 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
       <div class="win-track"><div class="win-fill est-safe" id="bar-d30" style="width:0%"></div></div>
       <div class="win-pct safe" id="pct-d30">—</div>
       <div class="win-tokens" id="tok-d30">—</div>
+    </div>
+  </div>
+
+  <!-- Dual graph cards -->
+  <div class="two-graphs">
+    <div class="graph-card">
+      <div class="gc-label">Daily Usage</div>
+      <div class="gc-val safe" id="g1-peak">—</div>
+      <div class="gc-sub">peak this week</div>
+      <div class="gc-callout" id="g1-callout" style="opacity:0">
+        <span id="g1-day" style="color:#8b949e"></span><br>
+        <span id="g1-val" style="font-weight:700"></span>
+      </div>
+      <svg class="g-svg" id="g-svg1" height="110" viewBox="0 0 240 110" preserveAspectRatio="none"></svg>
+      <div class="g-xlabels" id="g-xl1"></div>
+    </div>
+    <div class="graph-card">
+      <div class="gc-label">7-Day Burn</div>
+      <div class="gc-val safe" id="g2-pct">—</div>
+      <div class="gc-sub">of limit reached</div>
+      <div class="gc-callout" id="g2-callout" style="opacity:0">
+        <span id="g2-day" style="color:#8b949e"></span><br>
+        <span id="g2-val" style="font-weight:700"></span>
+      </div>
+      <svg class="g-svg" id="g-svg2" height="110" viewBox="-22 0 262 110" preserveAspectRatio="none"></svg>
+      <div class="g-xlabels" id="g-xl2"></div>
     </div>
   </div>
 
@@ -521,6 +560,7 @@ async function refresh(){
       document.getElementById('d7-range').textContent = 'waiting for data…';
     }
 
+    renderGraphs(s.daily_buckets||{}, c.limit_d7||10000000, c.warn_at, c.stop_at);
     setWarn(c.warn_at, false); setStop(c.stop_at, false);
     if(!_limDirty){
       document.getElementById('lh5').value  = c.limit_h5;
@@ -567,6 +607,166 @@ async function doQuit(){
   await fetch('/api/quit', {method:'POST'});
   document.body.innerHTML = '<div style="text-align:center;padding:60px;color:#8b949e;font-family:system-ui">Menu bar app stopped.<br><br><small>Relaunch from terminal or login again.</small></div>';
 }
+
+// ── dual graph helpers ────────────────────────────────────────────────────────
+const GW=240,GH=110,GPL=4,GPR=4,GPT=8,GPB=4;
+const GplotW=GW-GPL-GPR, GplotH=GH-GPT-GPB;
+
+function _cubicPath(pts){
+  let d=`M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
+  for(let i=1;i<pts.length;i++){
+    const dx=(pts[i].x-pts[i-1].x)/2.6;
+    d+=` C${(pts[i-1].x+dx).toFixed(1)},${pts[i-1].y.toFixed(1)} ${(pts[i].x-dx).toFixed(1)},${pts[i].y.toFixed(1)} ${pts[i].x.toFixed(1)},${pts[i].y.toFixed(1)}`;
+  }
+  return d;
+}
+
+const _COLOR={safe:'#3fb950',warn:'#d29922',danger:'#f85149'};
+const _cls=(p,w,s)=>p>=s?'danger':p>=w?'warn':'safe';
+const _fmtM=n=>n>=1e6?(n/1e6).toFixed(2)+'M':n>=1000?(n/1000).toFixed(0)+'K':String(n);
+
+let _g1hi=null, _g2hi=null;
+
+function _buildDayPts(daily, limit_d7, warn_at, stop_at){
+  const keys = Object.keys(daily).sort();
+  const dailyAlloc = limit_d7 / 7;
+  const maxY = dailyAlloc * 1.35;
+  return keys.map((k,i)=>{
+    const tok = daily[k]||0;
+    const pct = dailyAlloc ? tok/dailyAlloc*100 : 0;
+    const isToday = i===keys.length-1;
+    const d = new Date(k+'T00:00:00Z');
+    const label = isToday ? 'Today' : d.toLocaleDateString('en-US',{weekday:'short'});
+    const sub   = d.toLocaleDateString('en-US',{month:'short',day:'numeric'});
+    return {
+      x: GPL + i*(GplotW/(keys.length-1)),
+      y: GPT + GplotH*(1-Math.min(tok,maxY)/maxY),
+      tok, pct, isToday, label, sub, maxY, dailyAlloc
+    };
+  });
+}
+
+function _buildCumPts(daily, limit_d7, warn_at, stop_at){
+  const keys = Object.keys(daily).sort();
+  const maxY = limit_d7 * 1.08;
+  let cum=0;
+  return keys.map((k,i)=>{
+    cum += daily[k]||0;
+    const pct = limit_d7 ? cum/limit_d7*100 : 0;
+    const isToday = i===keys.length-1;
+    const d = new Date(k+'T00:00:00Z');
+    const label = isToday ? 'Today' : d.toLocaleDateString('en-US',{weekday:'short'});
+    const sub   = d.toLocaleDateString('en-US',{month:'short',day:'numeric'});
+    return { x: GPL+i*(GplotW/(keys.length-1)), y: GPT+GplotH*(1-cum/maxY), cum, pct, isToday, label, sub, maxY };
+  });
+}
+
+function _drawDaily(pts, hoverIdx, warn_at, stop_at){
+  const svg = document.getElementById('g-svg1');
+  if(!svg||!pts.length) return;
+  const lc = _COLOR[_cls(Math.max(...pts.map(p=>p.pct)), warn_at, stop_at)];
+  const refY = GPT + GplotH*(1 - pts[0].dailyAlloc/pts[0].maxY);
+  const linePath = _cubicPath(pts);
+  const areaPath = linePath+` L${pts[pts.length-1].x},${GPT+GplotH} L${pts[0].x},${GPT+GplotH} Z`;
+  svg.innerHTML=`
+    <defs><linearGradient id="dg1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="${lc}" stop-opacity="0.4"/>
+      <stop offset="85%" stop-color="${lc}" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="${lc}" stop-opacity="0"/>
+    </linearGradient></defs>
+    <line x1="${GPL}" y1="${refY}" x2="${GPL+GplotW}" y2="${refY}" stroke="#fff" stroke-opacity="0.07" stroke-width="1" stroke-dasharray="3 3"/>
+    <path d="${areaPath}" fill="url(#dg1)"/>
+    <path d="${linePath}" fill="none" stroke="${lc}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    ${hoverIdx!=null?`<line x1="${pts[hoverIdx].x}" y1="${GPT}" x2="${pts[hoverIdx].x}" y2="${GPT+GplotH}" stroke="#fff" stroke-opacity="0.1" stroke-width="1"/>`:''}
+    ${pts.map((p,i)=>{const c=_cls(p.pct,warn_at,stop_at),big=i===hoverIdx;return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${big?5:p.isToday?3.5:2.5}" fill="${p.isToday&&!big?'#58a6ff':_COLOR[c]}" stroke="#161b22" stroke-width="1.5"/>`;}).join('')}
+  `;
+  document.getElementById('g-xl1').innerHTML=pts.map((p,i)=>{
+    const c=p.isToday?'g-today':(i===hoverIdx?'g-hl':'');
+    return `<span class="${c}">${p.label}<br><span style="font-size:.46rem">${p.sub.split(' ')[1]}</span></span>`;
+  }).join('');
+}
+
+function _drawBurn(pts, hoverIdx, warn_at, stop_at, limit_d7){
+  const svg = document.getElementById('g-svg2');
+  if(!svg||!pts.length) return;
+  const lc  = _COLOR[_cls(pts[pts.length-1].pct, warn_at, stop_at)];
+  const maxY= pts[0].maxY;
+  const refY= GPT + GplotH*(1 - limit_d7/maxY);
+  const linePath = _cubicPath(pts);
+  const yAxis = [0,25,50,75,100].map(pct=>{
+    const y = GPT + GplotH*(1 - pct/100*(limit_d7/maxY));
+    return `<text x="${GPL-2}" y="${y+3}" fill="#484f58" font-size="8" font-family="-apple-system,sans-serif" text-anchor="end">${pct}%</text>
+    <line x1="${GPL}" y1="${y}" x2="${GPL+GplotW}" y2="${y}" stroke="#fff" stroke-opacity="${pct===100?0.12:0.04}" stroke-width="1" stroke-dasharray="${pct===100?'4 4':'none'}"/>`;
+  }).join('');
+  svg.innerHTML=`
+    ${yAxis}
+    <path d="${linePath}" fill="none" stroke="${lc}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    ${hoverIdx!=null?`<line x1="${pts[hoverIdx].x}" y1="${GPT}" x2="${pts[hoverIdx].x}" y2="${GPT+GplotH}" stroke="#fff" stroke-opacity="0.1" stroke-width="1"/>`:''}
+    ${pts.map((p,i)=>{const c=_cls(p.pct,warn_at,stop_at),big=i===hoverIdx;return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${big?5:p.isToday?3.5:2.5}" fill="${p.isToday&&!big?'#58a6ff':_COLOR[c]}" stroke="#161b22" stroke-width="1.5"/>`;}).join('')}
+  `;
+  document.getElementById('g-xl2').innerHTML=pts.map((p,i)=>{
+    const c=p.isToday?'g-today':(i===hoverIdx?'g-hl':'');
+    return `<span class="${c}">${p.label}<br><span style="font-size:.46rem">${p.sub.split(' ')[1]}</span></span>`;
+  }).join('');
+}
+
+function _attachGraphHover(svgId, getPts, calloutId, dayId, valId, getHi, setHi, renderFn, isDaily, warn_at, stop_at){
+  const el=document.getElementById(svgId);
+  if(!el) return;
+  el.addEventListener('mousemove',e=>{
+    const pts=getPts(); if(!pts||!pts.length) return;
+    const rect=el.getBoundingClientRect();
+    const mx=(e.clientX-rect.left)/rect.width*GW;
+    let best=0,bestDx=Infinity;
+    pts.forEach((p,i)=>{const dx=Math.abs(p.x-mx);if(dx<bestDx){bestDx=dx;best=i;}});
+    if(best!==getHi()){
+      setHi(best);
+      const p=pts[best], c=_cls(p.pct,warn_at,stop_at);
+      document.getElementById(calloutId).style.opacity='1';
+      document.getElementById(dayId).textContent=p.isToday?'Today':p.label+', '+p.sub;
+      const valEl=document.getElementById(valId);
+      valEl.textContent = isDaily
+        ? _fmtM(p.tok)+' ('+p.pct.toFixed(1)+'% of daily)'
+        : _fmtM(p.cum)+' total ('+p.pct.toFixed(1)+'%)';
+      valEl.className=c;
+      renderFn();
+    }
+  });
+  el.addEventListener('mouseleave',()=>{
+    setHi(null);
+    document.getElementById(calloutId).style.opacity='0';
+    renderFn();
+  });
+}
+
+let _g1pts=null, _g2pts=null;
+
+function renderGraphs(daily, limit_d7, warn_at, stop_at){
+  if(!daily||Object.keys(daily).length===0) return;
+  _g1pts = _buildDayPts(daily, limit_d7, warn_at, stop_at);
+  _g2pts = _buildCumPts(daily, limit_d7, warn_at, stop_at);
+
+  // peak label
+  const peak = Math.max(..._g1pts.map(p=>p.tok));
+  const peakPct = _g1pts[0].dailyAlloc ? peak/_g1pts[0].dailyAlloc*100 : 0;
+  const peakEl = document.getElementById('g1-peak');
+  if(peakEl){ peakEl.textContent=_fmtM(peak); peakEl.className='gc-val '+_cls(peakPct,warn_at,stop_at); }
+
+  const burnPct = _g2pts[_g2pts.length-1].pct;
+  const burnEl  = document.getElementById('g2-pct');
+  if(burnEl){ burnEl.textContent=burnPct.toFixed(1)+'%'; burnEl.className='gc-val '+_cls(burnPct,warn_at,stop_at); }
+
+  _drawDaily(_g1pts, _g1hi, warn_at, stop_at);
+  _drawBurn (_g2pts, _g2hi, warn_at, stop_at, limit_d7);
+}
+
+// attach hover once
+(function(){
+  let _wa=50,_sa=60,_ld7=10000000;
+  function reRender(){ if(_g1pts)_drawDaily(_g1pts,_g1hi,_wa,_sa); if(_g2pts)_drawBurn(_g2pts,_g2hi,_wa,_sa,_ld7); }
+  _attachGraphHover('g-svg1',()=>_g1pts,'g1-callout','g1-day','g1-val',()=>_g1hi,v=>{_g1hi=v;},reRender,true,_wa,_sa);
+  _attachGraphHover('g-svg2',()=>_g2pts,'g2-callout','g2-day','g2-val',()=>_g2hi,v=>{_g2hi=v;},reRender,false,_wa,_sa);
+})();
 
 refresh();
 setInterval(refresh, 15000);
