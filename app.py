@@ -220,6 +220,7 @@ SETTINGS_HTML = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Claude Token Tracker</title>
+<link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='none' stroke='%23ffffff26' stroke-width='4'/%3E%3Ccircle cx='16' cy='16' r='11' fill='none' stroke='%233fb950' stroke-width='4' stroke-linecap='round' stroke-dasharray='45 70' stroke-dashoffset='17' transform='rotate(-90 16 16)'/%3E%3C/svg%3E">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0d1117;color:#e6edf3;min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:32px 16px}
@@ -424,6 +425,14 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
 let cfg = {warn_at:50, stop_at:60, limit_h5:900000, limit_h24:2000000, limit_d7:10000000, limit_d30:35000000};
 let _limDirty = false;  // true while user is editing a limit field — suppresses auto-refresh overwrite
 
+function updateFavicon(pct, cl){
+  const color = {safe:'#3fb950', warn:'#d29922', danger:'#f85149'}[cl] || '#3fb950';
+  const circ  = 69.1;
+  const arc   = Math.max(0, (pct / 100 * circ)).toFixed(1);
+  const svg   = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="11" fill="none" stroke="#ffffff26" stroke-width="4"/><circle cx="16" cy="16" r="11" fill="none" stroke="${color}" stroke-width="4" stroke-linecap="round" stroke-dasharray="${arc} ${circ}" stroke-dashoffset="17" transform="rotate(-90 16 16)"/></svg>`;
+  document.getElementById('favicon').href = 'data:image/svg+xml,' + encodeURIComponent(svg);
+}
+
 const fmt  = n => n != null ? Number(n).toLocaleString() : '—';
 const fmtK = n => (n == null || isNaN(n)) ? '—' : n >= 1000000 ? (n/1000000).toFixed(1)+'M' : n >= 1000 ? (n/1000).toFixed(0)+'K' : String(n);
 const cls  = (p,w,s) => p>=s?'danger':p>=w?'warn':'safe';
@@ -454,6 +463,7 @@ async function refresh(){
     const pct = (s.official_pct != null && s.official_pct > 0) ? Math.min(100, s.official_pct) : (lh5 ? Math.min(100, h5/lh5*100) : 0);
     const cl  = cls(pct, c.warn_at, c.stop_at);
 
+    updateFavicon(pct, cl);
     document.getElementById('big-pct').textContent  = pct.toFixed(1)+'%';
     document.getElementById('big-pct').className    = 'big-pct '+cl;
     document.getElementById('p-detail').textContent = s.official_pct != null ? fmt(h5)+' tokens (Anthropic reported)' : fmt(h5)+' / '+fmt(lh5)+' tokens';
@@ -569,7 +579,12 @@ setInterval(refresh, 15000);
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
-            self._respond(200, "text/html", SETTINGS_HTML.encode())
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(SETTINGS_HTML.encode())
+            return
         elif self.path == "/api/state":
             self._json(load_state())
         elif self.path == "/api/config":
