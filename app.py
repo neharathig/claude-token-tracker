@@ -662,10 +662,11 @@ class TrackerApp(rumps.App):
             None,
             rumps.MenuItem("Quit", callback=rumps.quit_application),
         ]
-        self._last_pct   = -1.0
-        self._in_danger  = False
-        self._warn       = DEFAULT_CONFIG["warn_at"]
-        self._stop       = DEFAULT_CONFIG["stop_at"]
+        self._last_pct      = -1.0
+        self._in_danger     = False
+        self._warn          = DEFAULT_CONFIG["warn_at"]
+        self._stop          = DEFAULT_CONFIG["stop_at"]
+        self._last_resets_at = None
         self.icon        = None
         self.template    = True
         self._start_server()
@@ -683,19 +684,35 @@ class TrackerApp(rumps.App):
         stop   = config.get("stop_at", 60)
 
         # Prefer official rate-limit % from Claude Code's statusLine JSON.
-        # Falls back to token-counting when statusLine data isn't present yet
+        # Falls back to token-counting when statusLine data isn't present
         # (first message of session, or non-Pro plan without rate_limits).
         official_pct = state.get("official_pct")
         resets_at    = state.get("resets_at")
-        # If the 5-hour window has already reset, the saved official_pct is stale —
-        # discard it so the app doesn't show yesterday's high number at session start.
-        if resets_at and official_pct is not None:
-            if datetime.now(timezone.utc).timestamp() > resets_at:
-                official_pct = None
+        now_ts       = datetime.now(timezone.utc).timestamp()
+
+        # Detect window transitions: when resets_at changes, the first
+        # official_pct written alongside it still carries the OLD window's
+        # number — discard it so we don't flash the previous high value.
+        new_window = (resets_at is not None and
+                      self._last_resets_at is not None and
+                      resets_at != self._last_resets_at)
+        if resets_at is not None:
+            self._last_resets_at = resets_at
+
+        # Also discard if window has expired and hook hasn't fired yet
+        reset_expired = bool(resets_at and now_ts > resets_at)
+        if new_window or reset_expired:
+            official_pct = None
+
         if official_pct is not None and official_pct > 0:
-            pct  = min(100.0, float(official_pct))
-            total = 100          # denominator is irrelevant — we have the % directly
-            used  = pct          # shown as "X% of 100%" in menu
+            pct   = min(100.0, float(official_pct))
+            total = 100
+            used  = pct
+        elif new_window or reset_expired:
+            # JSONL h5 is a rolling window — inflated right after billing reset
+            pct   = 0.0
+            total = config.get("limit_h5", 2_340_000)
+            used  = 0
         else:
             total = config.get("limit_h5", 2_340_000)
             used  = (state.get("windows", {}).get("h5") or state.get("tokens_used") or 0)
