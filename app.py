@@ -383,7 +383,7 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
         <span id="g1-day" style="color:#8b949e"></span><br>
         <span id="g1-val" style="font-weight:700"></span>
       </div>
-      <svg class="g-svg" id="g-svg1" height="110" viewBox="0 0 240 110" preserveAspectRatio="none"></svg>
+      <svg class="g-svg" id="g-svg1" height="150" viewBox="0 0 240 150" preserveAspectRatio="none"></svg>
       <div class="g-xlabels" id="g-xl1"></div>
     </div>
     <div class="graph-card">
@@ -394,7 +394,7 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
         <span id="g2-day" style="color:#8b949e"></span><br>
         <span id="g2-val" style="font-weight:700"></span>
       </div>
-      <svg class="g-svg" id="g-svg2" height="110" viewBox="-22 0 262 110" preserveAspectRatio="none"></svg>
+      <svg class="g-svg" id="g-svg2" height="150" viewBox="-22 0 262 150" preserveAspectRatio="none"></svg>
       <div class="g-xlabels" id="g-xl2"></div>
     </div>
   </div>
@@ -560,7 +560,7 @@ async function refresh(){
       document.getElementById('d7-range').textContent = 'waiting for data…';
     }
 
-    renderGraphs(s.daily_buckets||{}, c.limit_d7||10000000, c.warn_at, c.stop_at);
+    renderGraphs(s.daily_buckets||{}, c.limit_d7||10000000, c.warn_at, c.stop_at, s.seven_day_resets_at||null, s.seven_day_pct??null, (s.windows&&s.windows.d7)||null);
     setWarn(c.warn_at, false); setStop(c.stop_at, false);
     if(!_limDirty){
       document.getElementById('lh5').value  = c.limit_h5;
@@ -609,7 +609,7 @@ async function doQuit(){
 }
 
 // ── dual graph helpers ────────────────────────────────────────────────────────
-const GW=240,GH=110,GPL=4,GPR=4,GPT=8,GPB=4;
+const GW=240,GH=150,GPL=4,GPR=4,GPT=10,GPB=4;
 const GplotW=GW-GPL-GPR, GplotH=GH-GPT-GPB;
 
 function _cubicPath(pts){
@@ -627,37 +627,81 @@ const _fmtM=n=>n>=1e6?(n/1e6).toFixed(2)+'M':n>=1000?(n/1000).toFixed(0)+'K':Str
 
 let _g1hi=null, _g2hi=null;
 
-function _buildDayPts(daily, limit_d7, warn_at, stop_at){
-  const keys = Object.keys(daily).sort();
-  const dailyAlloc = limit_d7 / 7;
-  const maxY = dailyAlloc * 1.35;
-  return keys.map((k,i)=>{
-    const tok = daily[k]||0;
-    const pct = dailyAlloc ? tok/dailyAlloc*100 : 0;
-    const isToday = i===keys.length-1;
+function _buildSlots(daily, seven_day_resets_at){
+  const allPast = Object.keys(daily).sort();
+  if(!seven_day_resets_at) return { allDays: allPast, pastKeys: allPast };
+  const windowStart = new Date((seven_day_resets_at - 7*24*3600) * 1000);
+  const startDate = windowStart.toISOString().slice(0,10);
+  const allDays = [];
+  for(let i=0; i<7; i++){
+    const d = new Date(windowStart.getTime() + i*24*3600*1000);
+    allDays.push(d.toISOString().slice(0,10));
+  }
+  const pastKeys = allPast.filter(k => k >= startDate);
+  return { allDays, pastKeys };
+}
+
+function _xOf(key, allDays){
+  const i = allDays.indexOf(key);
+  return GPL + (allDays.length > 1 ? i*(GplotW/(allDays.length-1)) : GplotW/2);
+}
+
+function _xlabels(allDays, pastKeys, hoverKey){
+  return allDays.map(k=>{
+    const isPast = pastKeys.includes(k);
+    const isToday = isPast && k === pastKeys[pastKeys.length-1];
+    const isHover = k === hoverKey;
     const d = new Date(k+'T00:00:00Z');
     const label = isToday ? 'Today' : d.toLocaleDateString('en-US',{weekday:'short'});
     const sub   = d.toLocaleDateString('en-US',{month:'short',day:'numeric'});
+    const cls   = isToday ? 'g-today' : (isHover ? 'g-hl' : '');
+    const style = isPast ? '' : 'opacity:.28';
+    return `<span class="${cls}" style="${style}">${label}<br><span style="font-size:.46rem">${sub.split(' ')[1]}</span></span>`;
+  }).join('');
+}
+
+function _buildDayPts(daily, limit_d7, warn_at, stop_at, seven_day_resets_at){
+  const {allDays, pastKeys} = _buildSlots(daily, seven_day_resets_at);
+  if(!pastKeys.length) return [];
+  const dailyAlloc = limit_d7 / 7;
+  const maxY = dailyAlloc * 1.35;
+  return pastKeys.map(k=>{
+    const tok = daily[k]||0;
+    const pct = dailyAlloc ? tok/dailyAlloc*100 : 0;
+    const isToday = k === pastKeys[pastKeys.length-1];
+    const d = new Date(k+'T00:00:00Z');
     return {
-      x: GPL + i*(GplotW/(keys.length-1)),
+      x: _xOf(k, allDays),
       y: GPT + GplotH*(1-Math.min(tok,maxY)/maxY),
-      tok, pct, isToday, label, sub, maxY, dailyAlloc
+      tok, pct, isToday, allDays, pastKeys,
+      label: isToday ? 'Today' : d.toLocaleDateString('en-US',{weekday:'short'}),
+      sub: d.toLocaleDateString('en-US',{month:'short',day:'numeric'}),
+      maxY, dailyAlloc
     };
   });
 }
 
-function _buildCumPts(daily, limit_d7, warn_at, stop_at){
-  const keys = Object.keys(daily).sort();
+function _buildCumPts(daily, limit_d7, warn_at, stop_at, seven_day_resets_at, windows_d7){
+  const {allDays, pastKeys} = _buildSlots(daily, seven_day_resets_at);
+  if(!pastKeys.length) return [];
   const maxY = limit_d7 * 1.08;
+  // Scale daily bucket totals to match the authoritative windows.d7 rolling total
+  const rawTotal = pastKeys.reduce((s,k)=>s+(daily[k]||0), 0);
+  const scale = (windows_d7 && rawTotal > 0) ? windows_d7 / rawTotal : 1;
   let cum=0;
-  return keys.map((k,i)=>{
-    cum += daily[k]||0;
+  return pastKeys.map(k=>{
+    cum += (daily[k]||0) * scale;
     const pct = limit_d7 ? cum/limit_d7*100 : 0;
-    const isToday = i===keys.length-1;
+    const isToday = k === pastKeys[pastKeys.length-1];
     const d = new Date(k+'T00:00:00Z');
-    const label = isToday ? 'Today' : d.toLocaleDateString('en-US',{weekday:'short'});
-    const sub   = d.toLocaleDateString('en-US',{month:'short',day:'numeric'});
-    return { x: GPL+i*(GplotW/(keys.length-1)), y: GPT+GplotH*(1-cum/maxY), cum, pct, isToday, label, sub, maxY };
+    return {
+      x: _xOf(k, allDays),
+      y: GPT + GplotH*(1-cum/maxY),
+      cum, pct, isToday, allDays, pastKeys,
+      label: isToday ? 'Today' : d.toLocaleDateString('en-US',{weekday:'short'}),
+      sub: d.toLocaleDateString('en-US',{month:'short',day:'numeric'}),
+      maxY
+    };
   });
 }
 
@@ -680,10 +724,10 @@ function _drawDaily(pts, hoverIdx, warn_at, stop_at){
     ${hoverIdx!=null?`<line x1="${pts[hoverIdx].x}" y1="${GPT}" x2="${pts[hoverIdx].x}" y2="${GPT+GplotH}" stroke="#fff" stroke-opacity="0.1" stroke-width="1"/>`:''}
     ${pts.map((p,i)=>{const c=_cls(p.pct,warn_at,stop_at),big=i===hoverIdx;return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${big?5:p.isToday?3.5:2.5}" fill="${p.isToday&&!big?'#58a6ff':_COLOR[c]}" stroke="#161b22" stroke-width="1.5"/>`;}).join('')}
   `;
-  document.getElementById('g-xl1').innerHTML=pts.map((p,i)=>{
-    const c=p.isToday?'g-today':(i===hoverIdx?'g-hl':'');
-    return `<span class="${c}">${p.label}<br><span style="font-size:.46rem">${p.sub.split(' ')[1]}</span></span>`;
-  }).join('');
+  const allDays1 = pts[0].allDays, pastKeys1 = pts[0].pastKeys;
+  const hoverKey1 = hoverIdx!=null ? pastKeys1[hoverIdx] : null;
+  document.getElementById('g-xl1').style.gridTemplateColumns=`repeat(${allDays1.length},1fr)`;
+  document.getElementById('g-xl1').innerHTML = _xlabels(allDays1, pastKeys1, hoverKey1);
 }
 
 function _drawBurn(pts, hoverIdx, warn_at, stop_at, limit_d7){
@@ -691,23 +735,28 @@ function _drawBurn(pts, hoverIdx, warn_at, stop_at, limit_d7){
   if(!svg||!pts.length) return;
   const lc  = _COLOR[_cls(pts[pts.length-1].pct, warn_at, stop_at)];
   const maxY= pts[0].maxY;
-  const refY= GPT + GplotH*(1 - limit_d7/maxY);
   const linePath = _cubicPath(pts);
   const yAxis = [0,25,50,75,100].map(pct=>{
     const y = GPT + GplotH*(1 - pct/100*(limit_d7/maxY));
     return `<text x="${GPL-2}" y="${y+3}" fill="#484f58" font-size="8" font-family="-apple-system,sans-serif" text-anchor="end">${pct}%</text>
-    <line x1="${GPL}" y1="${y}" x2="${GPL+GplotW}" y2="${y}" stroke="#fff" stroke-opacity="${pct===100?0.12:0.04}" stroke-width="1" stroke-dasharray="${pct===100?'4 4':'none'}"/>`;
+    <line x1="${GPL}" y1="${y}" x2="${GPL+GplotW}" y2="${y}" stroke="#fff" stroke-opacity="${pct===100?0.14:0.05}" stroke-width="1" stroke-dasharray="${pct===100?'4 4':'2 4'}"/>`;
   }).join('');
+  const allDays2 = pts[0].allDays;
+  const lastPt = pts[pts.length-1];
+  const futureDash = allDays2.length > pts.length
+    ? `<line x1="${lastPt.x.toFixed(1)}" y1="${lastPt.y.toFixed(1)}" x2="${_xOf(allDays2[allDays2.length-1], allDays2).toFixed(1)}" y2="${lastPt.y.toFixed(1)}" stroke="#484f58" stroke-width="1.5" stroke-dasharray="3 4" opacity="0.5"/>`
+    : '';
   svg.innerHTML=`
     ${yAxis}
+    ${futureDash}
     <path d="${linePath}" fill="none" stroke="${lc}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     ${hoverIdx!=null?`<line x1="${pts[hoverIdx].x}" y1="${GPT}" x2="${pts[hoverIdx].x}" y2="${GPT+GplotH}" stroke="#fff" stroke-opacity="0.1" stroke-width="1"/>`:''}
     ${pts.map((p,i)=>{const c=_cls(p.pct,warn_at,stop_at),big=i===hoverIdx;return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${big?5:p.isToday?3.5:2.5}" fill="${p.isToday&&!big?'#58a6ff':_COLOR[c]}" stroke="#161b22" stroke-width="1.5"/>`;}).join('')}
   `;
-  document.getElementById('g-xl2').innerHTML=pts.map((p,i)=>{
-    const c=p.isToday?'g-today':(i===hoverIdx?'g-hl':'');
-    return `<span class="${c}">${p.label}<br><span style="font-size:.46rem">${p.sub.split(' ')[1]}</span></span>`;
-  }).join('');
+  const pastKeys2 = pts[0].pastKeys;
+  const hoverKey2 = hoverIdx!=null ? pastKeys2[hoverIdx] : null;
+  document.getElementById('g-xl2').style.gridTemplateColumns=`repeat(${allDays2.length},1fr)`;
+  document.getElementById('g-xl2').innerHTML = _xlabels(allDays2, pastKeys2, hoverKey2);
 }
 
 function _attachGraphHover(svgId, getPts, calloutId, dayId, valId, getHi, setHi, renderFn, isDaily, warn_at, stop_at){
@@ -739,21 +788,24 @@ function _attachGraphHover(svgId, getPts, calloutId, dayId, valId, getHi, setHi,
   });
 }
 
-let _g1pts=null, _g2pts=null;
+let _g1pts=null, _g2pts=null, _g_wa=50, _g_sa=60, _g_ld7=10000000;
 
-function renderGraphs(daily, limit_d7, warn_at, stop_at){
+function renderGraphs(daily, limit_d7, warn_at, stop_at, seven_day_resets_at, seven_day_pct, windows_d7){
   if(!daily||Object.keys(daily).length===0) return;
-  _g1pts = _buildDayPts(daily, limit_d7, warn_at, stop_at);
-  _g2pts = _buildCumPts(daily, limit_d7, warn_at, stop_at);
+  _g_wa=warn_at; _g_sa=stop_at; _g_ld7=limit_d7;
+  _g1pts = _buildDayPts(daily, limit_d7, warn_at, stop_at, seven_day_resets_at);
+  _g2pts = _buildCumPts(daily, limit_d7, warn_at, stop_at, seven_day_resets_at, windows_d7);
+  if(!_g1pts.length || !_g2pts.length) return;
 
-  // peak label
   const peak = Math.max(..._g1pts.map(p=>p.tok));
   const peakPct = _g1pts[0].dailyAlloc ? peak/_g1pts[0].dailyAlloc*100 : 0;
   const peakEl = document.getElementById('g1-peak');
   if(peakEl){ peakEl.textContent=_fmtM(peak); peakEl.className='gc-val '+_cls(peakPct,warn_at,stop_at); }
 
-  const burnPct = _g2pts[_g2pts.length-1].pct;
-  const burnEl  = document.getElementById('g2-pct');
+  // Use official 7-day pct if available, else windows.d7, else cumulative from daily buckets
+  const burnPct = seven_day_pct != null ? seven_day_pct
+                : (windows_d7 && limit_d7 ? windows_d7/limit_d7*100 : _g2pts[_g2pts.length-1].pct);
+  const burnEl = document.getElementById('g2-pct');
   if(burnEl){ burnEl.textContent=burnPct.toFixed(1)+'%'; burnEl.className='gc-val '+_cls(burnPct,warn_at,stop_at); }
 
   _drawDaily(_g1pts, _g1hi, warn_at, stop_at);
@@ -762,10 +814,9 @@ function renderGraphs(daily, limit_d7, warn_at, stop_at){
 
 // attach hover once
 (function(){
-  let _wa=50,_sa=60,_ld7=10000000;
-  function reRender(){ if(_g1pts)_drawDaily(_g1pts,_g1hi,_wa,_sa); if(_g2pts)_drawBurn(_g2pts,_g2hi,_wa,_sa,_ld7); }
-  _attachGraphHover('g-svg1',()=>_g1pts,'g1-callout','g1-day','g1-val',()=>_g1hi,v=>{_g1hi=v;},reRender,true,_wa,_sa);
-  _attachGraphHover('g-svg2',()=>_g2pts,'g2-callout','g2-day','g2-val',()=>_g2hi,v=>{_g2hi=v;},reRender,false,_wa,_sa);
+  function reRender(){ if(_g1pts)_drawDaily(_g1pts,_g1hi,_g_wa,_g_sa); if(_g2pts)_drawBurn(_g2pts,_g2hi,_g_wa,_g_sa,_g_ld7); }
+  _attachGraphHover('g-svg1',()=>_g1pts,'g1-callout','g1-day','g1-val',()=>_g1hi,v=>{_g1hi=v;},reRender,true,50,60);
+  _attachGraphHover('g-svg2',()=>_g2pts,'g2-callout','g2-day','g2-val',()=>_g2hi,v=>{_g2hi=v;},reRender,false,50,60);
 })();
 
 refresh();
