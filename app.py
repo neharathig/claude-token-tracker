@@ -220,7 +220,7 @@ SETTINGS_HTML = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Claude Token Tracker</title>
-<link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='none' stroke='%23ffffff26' stroke-width='4'/%3E%3Ccircle cx='16' cy='16' r='11' fill='none' stroke='%233fb950' stroke-width='4' stroke-linecap='round' stroke-dasharray='45 70' stroke-dashoffset='17' transform='rotate(-90 16 16)'/%3E%3C/svg%3E">
+<link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='none' stroke='%23ffffff26' stroke-width='4'/%3E%3Ccircle cx='16' cy='16' r='11' fill='none' stroke='%233fb950' stroke-width='4' stroke-linecap='round' stroke-dasharray='45 69.1' stroke-dashoffset='0' transform='rotate(-90 16 16)'/%3E%3C/svg%3E">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0d1117;color:#e6edf3;min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:32px 16px}
@@ -429,7 +429,7 @@ function updateFavicon(pct, cl){
   const color = {safe:'#3fb950', warn:'#d29922', danger:'#f85149'}[cl] || '#3fb950';
   const circ  = 69.1;
   const arc   = Math.max(0, (pct / 100 * circ)).toFixed(1);
-  const svg   = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="11" fill="none" stroke="#ffffff26" stroke-width="4"/><circle cx="16" cy="16" r="11" fill="none" stroke="${color}" stroke-width="4" stroke-linecap="round" stroke-dasharray="${arc} ${circ}" stroke-dashoffset="17" transform="rotate(-90 16 16)"/></svg>`;
+  const svg   = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="11" fill="none" stroke="#ffffff26" stroke-width="4"/><circle cx="16" cy="16" r="11" fill="none" stroke="${color}" stroke-width="4" stroke-linecap="round" stroke-dasharray="${arc} ${circ}" stroke-dashoffset="0" transform="rotate(-90 16 16)"/></svg>`;
   document.getElementById('favicon').href = 'data:image/svg+xml,' + encodeURIComponent(svg);
 }
 
