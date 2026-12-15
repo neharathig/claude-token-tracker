@@ -41,10 +41,19 @@ DEFAULT_CONFIG = {
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
 
+_file_cache = {"config_mtime": None, "config": None,
+               "state_mtime":  None, "rate_mtime": None, "state": None}
+
 def load_config():
     try:
+        mtime = os.path.getmtime(CONFIG_FILE)
+        if mtime == _file_cache["config_mtime"] and _file_cache["config"] is not None:
+            return _file_cache["config"]
         with open(CONFIG_FILE) as f:
-            return {**DEFAULT_CONFIG, **json.load(f)}
+            result = {**DEFAULT_CONFIG, **json.load(f)}
+        _file_cache["config_mtime"] = mtime
+        _file_cache["config"] = result
+        return result
     except Exception:
         return DEFAULT_CONFIG.copy()
 
@@ -54,6 +63,7 @@ def save_config(cfg):
         with os.fdopen(fd, "w") as f:
             json.dump(cfg, f, indent=2)
         os.replace(tmp, CONFIG_FILE)
+        _file_cache["config_mtime"] = None  # force reload on next tick
     except Exception:
         try: os.unlink(tmp)
         except: pass
@@ -61,6 +71,20 @@ def save_config(cfg):
 RATE_FILE = os.path.join(BASE_DIR, "rate_state.json")
 
 def load_state():
+    try:
+        s_mtime = os.path.getmtime(STATE_FILE)
+    except Exception:
+        s_mtime = None
+    try:
+        r_mtime = os.path.getmtime(RATE_FILE)
+    except Exception:
+        r_mtime = None
+
+    if (s_mtime is not None and s_mtime == _file_cache["state_mtime"] and
+            r_mtime is not None and r_mtime == _file_cache["rate_mtime"] and
+            _file_cache["state"] is not None):
+        return _file_cache["state"]
+
     try:
         with open(STATE_FILE) as f:
             state = json.load(f)
@@ -71,6 +95,10 @@ def load_state():
             state.update(json.load(f))   # merge rate data on top — no race, separate files
     except Exception:
         pass
+
+    _file_cache["state_mtime"] = s_mtime
+    _file_cache["rate_mtime"]  = r_mtime
+    _file_cache["state"]       = state
     return state
 
 # ─── Activity Ring Icon ──────────────────────────────────────────────────────
@@ -276,7 +304,7 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
 <body>
 <div class="wrap">
   <h1>🤖 Claude Token Tracker</h1>
-  <p class="sub"><span class="refresh-dot"></span>Auto-refreshes every 10s</p>
+  <p class="sub"><span class="refresh-dot"></span>Auto-refreshes every 15s</p>
 
   <!-- Primary (5-hour) card -->
   <div class="card">
@@ -531,7 +559,7 @@ async function doQuit(){
 }
 
 refresh();
-setInterval(refresh, 10000);
+setInterval(refresh, 15000);
 </script>
 </body>
 </html>"""
@@ -627,7 +655,6 @@ class TrackerApp(rumps.App):
         self.template    = True
         self._start_server()
         rumps.Timer(self._tick, 3).start()
-        rumps.Timer(self._pulse_tick, 1.5).start()
         self._tick(None)
 
     def _start_server(self):
@@ -660,23 +687,24 @@ class TrackerApp(rumps.App):
             pct   = min(100.0, used / total * 100) if total else 0.0
 
         self._in_danger = pct >= stop
-        icon_path, use_template = _write_icon(pct, warn, stop)
-        if icon_path:
-            self.icon     = icon_path
-            self.template = use_template
-            # Title: clean percentage; badge only on threshold
-            if pct >= stop:
-                self.title = f"{pct:.0f}% ⛔"
-            elif pct >= warn:
-                self.title = f"{pct:.0f}% ⚠"
+        if pct != self._last_pct or warn != self._warn or stop != self._stop:
+            icon_path, use_template = _write_icon(pct, warn, stop)
+            if icon_path:
+                self.icon     = icon_path
+                self.template = use_template
+                # Title: clean percentage; badge only on threshold
+                if pct >= stop:
+                    self.title = f"{pct:.0f}% ⛔"
+                elif pct >= warn:
+                    self.title = f"{pct:.0f}% ⚠"
+                else:
+                    self.title = f"{pct:.0f}%"
             else:
-                self.title = f"{pct:.0f}%"
-        else:
-            # PIL unavailable — unicode bar fallback
-            filled = round(pct / 100 * 10)
-            bar    = "█" * filled + "░" * (10 - filled)
-            suffix = " ⛔" if pct >= stop else (" ⚠" if pct >= warn else "")
-            self.title = f"▕{bar}▏{pct:.0f}%{suffix}"
+                # PIL unavailable — unicode bar fallback
+                filled = round(pct / 100 * 10)
+                bar    = "█" * filled + "░" * (10 - filled)
+                suffix = " ⛔" if pct >= stop else (" ⚠" if pct >= warn else "")
+                self.title = f"▕{bar}▏{pct:.0f}%{suffix}"
         if official_pct is not None:
             tok_used = (state.get("windows", {}).get("h5") or state.get("tokens_used") or 0)
             self._usage_item.title = f"5h: {pct:.1f}%  ({tok_used:,} tokens)"
