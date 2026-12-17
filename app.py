@@ -793,7 +793,7 @@ async function refresh(){
     if(!_limDirty){
       const patEl = document.getElementById('github-pat');
       const tog = document.getElementById('multi-toggle');
-      if(tog){ tog.checked = !!c.multi_user; _showMultiSection(!!c.multi_user); }
+      if(tog){ tog.checked = !!c.multi_user; cfg.multi_user = !!c.multi_user; _showMultiSection(!!c.multi_user); }
       if(patEl && !patEl.dataset.dirty) patEl.value = c.github_pat || '';
       _renderDeviceLabels(c.devices || {}, c.gists || {}, s.device_names || {});
     }
@@ -809,7 +809,7 @@ function _renderDeviceLabels(devices, gists, device_names){
   container.innerHTML = [...allHosts].map(h => {
     const label = devices[h] || device_names[h] || h;
     return `<div class="lim-field">
-      <label>${h}</label>
+      <label>${label}</label>
       <input class="lim-in device-label-in" data-host="${h}" value="${label}" placeholder="${h}" oninput="_limDirty=true">
     </div>`;
   }).join('');
