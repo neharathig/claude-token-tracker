@@ -1,8 +1,8 @@
 #!/bin/bash
 set -e
 
-TRACKER_DIR="/Users/malani/Documents/Claude Token Tracker"
-PLIST_LABEL="com.saurav.claudetracker"
+TRACKER_DIR="$(cd "$(dirname "$0")" && pwd)"
+PLIST_LABEL="com.$(id -un).claudetracker"
 PLIST_PATH="$HOME/Library/LaunchAgents/${PLIST_LABEL}.plist"
 VENV_DIR="$TRACKER_DIR/.venv"
 VENV_PYTHON="$VENV_DIR/bin/python3"
