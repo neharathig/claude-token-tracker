@@ -636,16 +636,26 @@ input:checked + .tog-track:before{transform:translateX(18px);background:#fff}
       </label>
     </div>
 
-    <div id="multiuser-section" style="display:none;margin-top:14px">
-      <div class="field-desc" style="margin-bottom:12px">Sync via GitHub Gist. Create a Personal Access Token with <code style="background:#21262d;padding:1px 5px;border-radius:3px">gist</code> scope and paste it below.</div>
-      <div class="lim-field" style="margin-bottom:16px">
-        <label>Personal Access Token</label>
-        <input type="password" id="github-pat" class="lim-in" placeholder="ghp_…" autocomplete="off">
+    <div id="multiuser-section" style="display:none;margin-top:12px">
+      <!-- status bar: visible when configured and details are collapsed -->
+      <div id="multiuser-status" style="display:none;display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:#161b22;border:1px solid #21262d;border-radius:6px">
+        <span style="font-size:.8rem;color:#3fb950">✓ Configured</span>
+        <button onclick="toggleMultiDetails()" style="padding:3px 10px;background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:5px;font-size:.75rem;cursor:pointer">Edit ▾</button>
       </div>
-
-      <div id="device-labels-section">
-        <div class="field-desc" style="margin-bottom:8px">Device labels (shown in graphs)</div>
-        <div id="device-labels-inputs" class="limits-grid" style="margin-bottom:0"></div>
+      <!-- collapsible details -->
+      <div id="multiuser-details" style="display:none;margin-top:4px">
+        <div class="field-desc" style="margin-bottom:12px">Sync via GitHub Gist. Create a Personal Access Token with <code style="background:#21262d;padding:1px 5px;border-radius:3px">gist</code> scope and paste it below.</div>
+        <div class="lim-field" style="margin-bottom:16px">
+          <label>Personal Access Token</label>
+          <input type="password" id="github-pat" class="lim-in" placeholder="ghp_…" autocomplete="off">
+        </div>
+        <div id="device-labels-section">
+          <div class="field-desc" style="margin-bottom:8px">Device labels (shown in graphs)</div>
+          <div id="device-labels-inputs" class="limits-grid" style="margin-bottom:0"></div>
+        </div>
+        <div style="text-align:right;margin-top:4px">
+          <button onclick="toggleMultiDetails()" style="padding:3px 10px;background:transparent;color:#8b949e;border:1px solid #30363d;border-radius:5px;font-size:.75rem;cursor:pointer">Done ▴</button>
+        </div>
       </div>
     </div>
 
@@ -662,13 +672,28 @@ input:checked + .tog-track:before{transform:translateX(18px);background:#fff}
 <script>
 let cfg = {warn_at:50, stop_at:60, limit_h5:900000, limit_h24:2000000, limit_d7:10000000, limit_d30:35000000, github_pat:'', devices:{}, gists:{}, multi_user:false};
 
-function _showMultiSection(on){
-  const sec = document.getElementById('multiuser-section');
-  if(sec) sec.style.display = on ? '' : 'none';
+function _showMultiSection(on, hasPat){
+  const sec     = document.getElementById('multiuser-section');
+  const status  = document.getElementById('multiuser-status');
+  const details = document.getElementById('multiuser-details');
+  if(!sec) return;
+  sec.style.display = on ? '' : 'none';
+  if(on){
+    const expand = !hasPat; // auto-expand on first setup; collapse if already configured
+    if(status)  status.style.display  = expand ? 'none' : 'flex';
+    if(details) details.style.display = expand ? ''     : 'none';
+  }
+}
+function toggleMultiDetails(){
+  const status  = document.getElementById('multiuser-status');
+  const details = document.getElementById('multiuser-details');
+  const open = details && details.style.display === 'none';
+  if(status)  status.style.display  = open ? 'none' : 'flex';
+  if(details) details.style.display = open ? ''     : 'none';
 }
 function onMultiToggle(on){
   cfg.multi_user = on;
-  _showMultiSection(on);
+  _showMultiSection(on, on ? !!cfg.github_pat : null);
   _limDirty = true;
 }
 let _limDirty = false;
@@ -793,7 +818,7 @@ async function refresh(){
     if(!_limDirty){
       const patEl = document.getElementById('github-pat');
       const tog = document.getElementById('multi-toggle');
-      if(tog){ tog.checked = !!c.multi_user; cfg.multi_user = !!c.multi_user; _showMultiSection(!!c.multi_user); }
+      if(tog){ tog.checked = !!c.multi_user; cfg.multi_user = !!c.multi_user; _showMultiSection(!!c.multi_user, !!c.github_pat); }
       if(patEl && !patEl.dataset.dirty) patEl.value = c.github_pat || '';
       _renderDeviceLabels(c.devices || {}, c.gists || {}, s.device_names || {});
     }
