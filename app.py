@@ -6,6 +6,17 @@ import os
 import tempfile
 import threading
 import subprocess
+import socket
+import time
+import urllib.request
+import urllib.error
+import ssl
+
+try:
+    import certifi as _certifi
+    _SSL_CTX = ssl.create_default_context(cafile=_certifi.where())
+except Exception:
+    _SSL_CTX = ssl.create_default_context()
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timezone
 
@@ -27,16 +38,31 @@ except ImportError:
 
 BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
-STATE_FILE  = os.path.join(BASE_DIR, "state.json")
 PORT        = 8765
 
+_LOCAL_HOSTNAME   = socket.gethostname()
+_LOCAL_STATE_FILE = os.path.join(BASE_DIR, f"state_{_LOCAL_HOSTNAME}.json")
+REGISTRY_FILENAME = "claude_tracker_registry.json"
+# Legacy fallback: if device-specific file doesn't exist yet, fall back to state.json
+# hook.py migrates it on its first run; app.py reads whichever exists
+def _local_state_path():
+    if os.path.exists(_LOCAL_STATE_FILE):
+        return _LOCAL_STATE_FILE
+    legacy = os.path.join(BASE_DIR, "state.json")
+    if os.path.exists(legacy):
+        return legacy
+    return _LOCAL_STATE_FILE
+
+STATE_FILE  = _local_state_path()  # used for /api/reset
+
 DEFAULT_CONFIG = {
-    "warn_at":   50,
-    "stop_at":   60,
-    "limit_h5":  3_454_000,
-    "limit_h24": 494_000,
-    "limit_d7":  3_454_000,
-    "limit_d30": 14_803_000,
+    "warn_at":    50,
+    "stop_at":    60,
+    "limit_h5":   3_454_000,
+    "limit_h24":  494_000,
+    "limit_d7":   3_454_000,
+    "limit_d30":  14_803_000,
+    "multi_user": False,
 }
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
@@ -71,8 +97,9 @@ def save_config(cfg):
 RATE_FILE = os.path.join(BASE_DIR, "rate_state.json")
 
 def load_state():
+    path = _local_state_path()
     try:
-        s_mtime = os.path.getmtime(STATE_FILE)
+        s_mtime = os.path.getmtime(path)
     except Exception:
         s_mtime = None
     try:
@@ -86,7 +113,7 @@ def load_state():
         return _file_cache["state"]
 
     try:
-        with open(STATE_FILE) as f:
+        with open(path) as f:
             state = json.load(f)
     except Exception:
         state = {"tokens_used": 0, "tokens_left": None, "last_updated": None}
@@ -100,6 +127,147 @@ def load_state():
     _file_cache["rate_mtime"]  = r_mtime
     _file_cache["state"]       = state
     return state
+
+# ─── Remote Gist Fetch ───────────────────────────────────────────────────────
+
+_remote_cache = {
+    "last_fetch":     0.0,
+    "device_buckets": {},  # {"2024-01-01": {"Work Mac": 12000, "Windows": 3000}, ...}
+    "device_names":   {},  # {hostname: label}
+}
+_remote_lock = threading.Lock()
+
+def _gist_get_headers(pat):
+    return {
+        "Authorization": f"token {pat}",
+        "Accept":        "application/vnd.github+json",
+        "User-Agent":    "claude-token-tracker/1.0",
+    }
+
+def _gist_urlopen(req, timeout=10):
+    return urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX)
+
+def _search_registry_gist(pat):
+    """Search the user's gists for the shared registry file. Returns gist_id or ''."""
+    req = urllib.request.Request(
+        "https://api.github.com/gists?per_page=100",
+        headers=_gist_get_headers(pat),
+    )
+    try:
+        with _gist_urlopen(req) as resp:
+            for g in json.loads(resp.read()):
+                if REGISTRY_FILENAME in g.get("files", {}):
+                    return g["id"]
+    except Exception:
+        pass
+    return ""
+
+def _read_registry(registry_gist_id, pat):
+    """Read the registry Gist. Returns {hostname: gist_id} map."""
+    url = f"https://api.github.com/gists/{registry_gist_id}"
+    req = urllib.request.Request(url, headers=_gist_get_headers(pat))
+    try:
+        with _gist_urlopen(req) as resp:
+            data     = json.loads(resp.read())
+            raw      = data["files"].get(REGISTRY_FILENAME, {}).get("content", "{}")
+            registry = json.loads(raw)
+            return {
+                hostname: entry.get("gist_id", "")
+                for hostname, entry in registry.get("devices", {}).items()
+            }
+    except Exception:
+        return {}
+
+def _fetch_remote_gists():
+    """Discover all devices via Registry Gist, fetch their state, update _remote_cache."""
+    config = load_config()
+    pat    = config.get("github_pat", "").strip()
+    labels = config.get("devices", {})
+
+    if not pat:
+        with _remote_lock:
+            _remote_cache["last_fetch"] = time.time()
+        return
+
+    # Find registry Gist (use cached ID, else search)
+    registry_gist_id = config.get("registry_gist_id", "")
+    if not registry_gist_id:
+        registry_gist_id = _search_registry_gist(pat)
+
+    if not registry_gist_id:
+        with _remote_lock:
+            _remote_cache["last_fetch"] = time.time()
+        return
+
+    # Read device→gist_id map from registry
+    device_gist_map = _read_registry(registry_gist_id, pat)
+
+    merged = {}
+    names  = {}
+
+    for hostname, gist_id in device_gist_map.items():
+        if hostname == _LOCAL_HOSTNAME or not gist_id:
+            continue
+        label    = labels.get(hostname, hostname)
+        filename = f"state_{hostname}.json"
+        url      = f"https://api.github.com/gists/{gist_id}"
+        req      = urllib.request.Request(url, headers=_gist_get_headers(pat))
+        try:
+            with _gist_urlopen(req) as resp:
+                data    = json.loads(resp.read())
+                content = data.get("files", {}).get(filename, {}).get("content", "")
+                if content:
+                    remote_state = json.loads(content)
+                    daily        = remote_state.get("daily_buckets", {})
+                    for day, tok in daily.items():
+                        if isinstance(tok, (int, float)) and tok > 0:
+                            merged.setdefault(day, {})[label] = int(tok)
+                    names[hostname] = label
+        except Exception:
+            pass
+
+    with _remote_lock:
+        _remote_cache["last_fetch"]     = time.time()
+        _remote_cache["device_buckets"] = merged
+        _remote_cache["device_names"]   = names
+
+def _maybe_refresh_remote():
+    """Trigger a background refresh if >5 minutes have elapsed since last fetch."""
+    with _remote_lock:
+        last = _remote_cache["last_fetch"]
+    if time.time() - last > 300:
+        threading.Thread(target=_fetch_remote_gists, daemon=True).start()
+
+def _get_device_buckets(local_state, config):
+    """Merge local device daily_buckets with remote cached data."""
+    local_label = config.get("devices", {}).get(_LOCAL_HOSTNAME, _LOCAL_HOSTNAME)
+    local_daily = local_state.get("daily_buckets", {})
+
+    device_buckets = {}
+    for day, tok in local_daily.items():
+        if isinstance(tok, (int, float)) and tok > 0:
+            device_buckets.setdefault(day, {})[local_label] = int(tok)
+
+    if not config.get("multi_user", False):
+        return device_buckets
+
+    _maybe_refresh_remote()
+    with _remote_lock:
+        remote_db = dict(_remote_cache["device_buckets"])
+
+    for day, dev_dict in remote_db.items():
+        for dev_label, tok in dev_dict.items():
+            if dev_label != local_label:
+                device_buckets.setdefault(day, {})[dev_label] = tok
+
+    return device_buckets
+
+def _get_device_names(config):
+    local_label = config.get("devices", {}).get(_LOCAL_HOSTNAME, _LOCAL_HOSTNAME)
+    names = {_LOCAL_HOSTNAME: local_label}
+    with _remote_lock:
+        names.update(_remote_cache["device_names"])
+    return names
 
 # ─── Activity Ring Icon ──────────────────────────────────────────────────────
 
@@ -126,7 +294,6 @@ def _make_ring_appkit(pct, warn_at, stop_at):
     lw = outer_r * 0.22
     r  = outer_r - lw / 2.0
 
-    # White below warning threshold, warm yellow at warning threshold, red at stop threshold
     if pct < warn_at:
         fg    = NSColor.colorWithWhite_alpha_(1.0, 0.85)
         track = NSColor.colorWithWhite_alpha_(1.0, 0.15)
@@ -137,7 +304,6 @@ def _make_ring_appkit(pct, warn_at, stop_at):
         fg    = NSColor.colorWithRed_green_blue_alpha_(251/255., 191/255., 36/255., 0.9)
         track = NSColor.colorWithRed_green_blue_alpha_(251/255., 191/255., 36/255., 0.15)
 
-    # Track: full circle
     t = NSBezierPath.bezierPath()
     t.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_(
         (cx, cy), r, 0, 360)
@@ -145,14 +311,13 @@ def _make_ring_appkit(pct, warn_at, stop_at):
     track.setStroke()
     t.stroke()
 
-    # Progress arc: clockwise from 12 o'clock (90° in AppKit's y-up coords)
     if pct > 0:
         sweep = 360.0 * pct / 100.0
         p = NSBezierPath.bezierPath()
         p.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise_(
             (cx, cy), r, 90.0, 90.0 - sweep, True)
         p.setLineWidth_(lw)
-        p.setLineCapStyle_(1)   # NSRoundLineCapStyle
+        p.setLineCapStyle_(1)
         fg.setStroke()
         p.stroke()
 
@@ -160,7 +325,7 @@ def _make_ring_appkit(pct, warn_at, stop_at):
 
     tiff   = img.TIFFRepresentation()
     bitmap = NSBitmapImageRep.imageRepWithData_(tiff)
-    png    = bitmap.representationUsingType_properties_(4, None)  # NSPNGFileType
+    png    = bitmap.representationUsingType_properties_(4, None)
     pil    = Image.open(_io.BytesIO(bytes(png))).convert("RGBA")
     return pil, False
 
@@ -174,7 +339,6 @@ def _make_ring_pil(pct, warn_at, stop_at):
     lw = max(1, int(outer_r * 0.22))
     r  = outer_r - lw / 2
 
-    # White → warm yellow → red matching warning/stop thresholds
     if pct < warn_at:
         fg, track = (255,255,255,220), (255,255,255,38)
     elif pct >= stop_at:
@@ -295,6 +459,13 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
 .lim-in:focus{outline:none;border-color:#58a6ff}
 .vmsg{font-size:.7rem;margin-top:4px;display:none}
 .vmsg.err{color:#f85149;display:block}.vmsg.hint{color:#d29922;display:block}
+/* multi-device toggle switch */
+.tog-sw{position:relative;display:inline-block;width:40px;height:22px;flex-shrink:0}
+.tog-sw input{opacity:0;width:0;height:0}
+.tog-track{position:absolute;cursor:pointer;inset:0;background:#21262d;border:1px solid #30363d;border-radius:11px;transition:.2s}
+.tog-track:before{position:absolute;content:"";height:16px;width:16px;left:2px;bottom:2px;background:#484f58;border-radius:50%;transition:.2s}
+input:checked + .tog-track{background:#1f6feb;border-color:#388bfd}
+input:checked + .tog-track:before{transform:translateX(18px);background:#fff}
 .btn-save{width:100%;padding:11px;background:#238636;color:#fff;border:none;border-radius:8px;font-size:.9rem;font-weight:600;cursor:pointer;transition:background .2s;margin-top:4px}
 .btn-save:hover{background:#2ea043}.btn-save.ok{background:#1f6feb}
 .save-msg{text-align:center;font-size:.75rem;height:18px;margin-top:5px;color:#3fb950}
@@ -307,12 +478,13 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
 .gc-label{font-size:.62rem;font-weight:600;color:#8b949e;text-transform:uppercase;letter-spacing:.07em;margin-bottom:3px}
 .gc-val{font-size:1.4rem;font-weight:800;line-height:1;margin-bottom:1px}
 .gc-sub{font-size:.6rem;color:#8b949e;margin-bottom:10px}
-.gc-callout{font-size:.62rem;min-height:20px;margin-bottom:7px;transition:opacity .15s;line-height:1.4}
+.gc-callout{font-size:.62rem;min-height:20px;margin-bottom:7px;transition:opacity .15s;line-height:1.5}
 .g-svg{width:100%;display:block;overflow:visible;cursor:crosshair}
 .g-xlabels{display:grid;grid-template-columns:repeat(7,1fr);margin-top:5px}
 .g-xlabels span{font-size:.5rem;color:#484f58;text-align:center;line-height:1.3}
 .g-xlabels span.g-hl{color:#e6edf3;font-weight:700}
 .g-xlabels span.g-today{color:#58a6ff;font-weight:700}
+.g-legend{margin-top:6px;min-height:14px;display:flex;flex-wrap:wrap;gap:4px}
 </style>
 </head>
 <body>
@@ -385,6 +557,7 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
       </div>
       <svg class="g-svg" id="g-svg1" height="150" viewBox="0 0 240 150" preserveAspectRatio="none"></svg>
       <div class="g-xlabels" id="g-xl1"></div>
+      <div class="g-legend" id="g-legend1"></div>
     </div>
     <div class="graph-card">
       <div class="gc-label">7-Day Burn</div>
@@ -396,6 +569,7 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
       </div>
       <svg class="g-svg" id="g-svg2" height="150" viewBox="-22 0 262 150" preserveAspectRatio="none"></svg>
       <div class="g-xlabels" id="g-xl2"></div>
+      <div class="g-legend" id="g-legend2"></div>
     </div>
   </div>
 
@@ -450,6 +624,31 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
       </div>
     </div>
 
+    <hr>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+      <div>
+        <div style="font-size:.95rem;font-weight:600;color:#fff;margin-bottom:2px">🖥 Multi-Device Sync</div>
+        <div class="field-desc" style="margin-bottom:0">Track tokens across multiple machines on one Claude account</div>
+      </div>
+      <label class="tog-sw">
+        <input type="checkbox" id="multi-toggle" onchange="onMultiToggle(this.checked)">
+        <span class="tog-track"></span>
+      </label>
+    </div>
+
+    <div id="multiuser-section" style="display:none;margin-top:14px">
+      <div class="field-desc" style="margin-bottom:12px">Sync via GitHub Gist. Create a Personal Access Token with <code style="background:#21262d;padding:1px 5px;border-radius:3px">gist</code> scope and paste it below.</div>
+      <div class="lim-field" style="margin-bottom:16px">
+        <label>Personal Access Token</label>
+        <input type="password" id="github-pat" class="lim-in" placeholder="ghp_…" autocomplete="off">
+      </div>
+
+      <div id="device-labels-section">
+        <div class="field-desc" style="margin-bottom:8px">Device labels (shown in graphs)</div>
+        <div id="device-labels-inputs" class="limits-grid" style="margin-bottom:0"></div>
+      </div>
+    </div>
+
     <button class="btn-save" id="save-btn" onclick="doSave()" style="margin-top:20px">Save Settings</button>
     <div class="save-msg" id="save-msg"></div>
 
@@ -461,8 +660,18 @@ input[type=range].ss::-webkit-slider-thumb{-webkit-appearance:none;width:17px;he
 </div>
 
 <script>
-let cfg = {warn_at:50, stop_at:60, limit_h5:900000, limit_h24:2000000, limit_d7:10000000, limit_d30:35000000};
-let _limDirty = false;  // true while user is editing a limit field — suppresses auto-refresh overwrite
+let cfg = {warn_at:50, stop_at:60, limit_h5:900000, limit_h24:2000000, limit_d7:10000000, limit_d30:35000000, github_pat:'', devices:{}, gists:{}, multi_user:false};
+
+function _showMultiSection(on){
+  const sec = document.getElementById('multiuser-section');
+  if(sec) sec.style.display = on ? '' : 'none';
+}
+function onMultiToggle(on){
+  cfg.multi_user = on;
+  _showMultiSection(on);
+  _limDirty = true;
+}
+let _limDirty = false;
 
 function updateFavicon(pct, cl){
   const color = {safe:'#3fb950', warn:'#d29922', danger:'#f85149'}[cl] || '#3fb950';
@@ -497,15 +706,23 @@ async function refresh(){
     const w   = s.windows || {};
     const h5  = w.h5  || 0;
     const lh5 = c.limit_h5  || 900000;
+    // Mirror the Python _tick() logic: window expiry takes priority over official_pct.
+    // official_pct==0 is a valid fresh-window reading — never fall back to JSONL for it.
+    const windowExpired = s.resets_at && (Date.now()/1000 > s.resets_at);
     if(s.stale){ document.getElementById('p-reset').textContent = 'No rate data from Claude Code'; }
-    // Prefer official % from claude -p /usage when available
-    const pct = (s.official_pct != null && s.official_pct > 0) ? Math.min(100, s.official_pct) : (lh5 ? Math.min(100, h5/lh5*100) : 0);
+    const pct = windowExpired
+      ? 0
+      : (s.official_pct != null
+          ? Math.min(100, s.official_pct)
+          : (lh5 ? Math.min(100, h5/lh5*100) : 0));
     const cl  = cls(pct, c.warn_at, c.stop_at);
 
     updateFavicon(pct, cl);
     document.getElementById('big-pct').textContent  = pct.toFixed(1)+'%';
     document.getElementById('big-pct').className    = 'big-pct '+cl;
-    document.getElementById('p-detail').textContent = s.official_pct != null ? fmt(h5)+' tokens (Anthropic reported)' : fmt(h5)+' / '+fmt(lh5)+' tokens';
+    // Token display: derive from official_pct when available so % and count are consistent
+    const h5Display = windowExpired ? 0 : (s.official_pct != null ? Math.round(s.official_pct / 100 * lh5) : h5);
+    document.getElementById('p-detail').textContent = (s.official_pct != null && !windowExpired) ? fmt(h5Display)+' tokens (Anthropic reported)' : fmt(h5Display)+' / '+fmt(lh5)+' tokens';
     document.getElementById('p-badge').textContent  = labels[cl];
     document.getElementById('p-badge').className    = 'badge '+cl;
     document.getElementById('h5-fill').style.width  = pct+'%';
@@ -518,11 +735,7 @@ async function refresh(){
        <div class="mpin s" style="left:${c.stop_at}%"></div>
        <div class="mtip s" style="left:${c.stop_at}%;${tooClose?'top:-13px':''}">🛑${c.stop_at}%</div>`;
 
-    // For h5, derive used tokens from official_pct × limit so the count is always
-    // consistent with the percentage (JSONL h5 is a rolling window, not Anthropic's
-    // fixed billing window, so using it directly produces inconsistent numbers).
-    const h5Display = s.official_pct != null ? Math.round(s.official_pct / 100 * c.limit_h5) : h5;
-    setWin('h5',  h5Display, c.limit_h5,  c.warn_at, c.stop_at, s.official_pct  ?? null, false);
+    setWin('h5', h5Display, lh5, c.warn_at, c.stop_at, windowExpired ? 0 : (s.official_pct ?? null), false);
     setWin('h24', w.h24||0, c.limit_h24, c.warn_at, c.stop_at, s.h24_est_pct   ?? null, true);
     setWin('d7',  w.d7||0,  c.limit_d7,  c.warn_at, c.stop_at, s.seven_day_pct ?? null, false);
     setWin('d30', w.d30||0, c.limit_d30, c.warn_at, c.stop_at, s.d30_est_pct   ?? null, true);
@@ -533,7 +746,6 @@ async function refresh(){
       document.getElementById('upd-time').textContent = 'Tokens last scanned at '+t;
     }
 
-    // 5h reset countdown
     if(s.resets_at){
       const remaining = s.resets_at - Date.now()/1000;
       if(remaining > 0){
@@ -548,9 +760,8 @@ async function refresh(){
       }
     }
 
-    // 7d: calculate real day number from the actual 7-day billing window reset time
     if(s.seven_day_resets_at){
-      const windowEnd   = s.seven_day_resets_at * 1000;          // ms
+      const windowEnd   = s.seven_day_resets_at * 1000;
       const windowStart = windowEnd - 7*24*3600*1000;
       const dayNum      = Math.min(7, Math.max(1, Math.floor((Date.now() - windowStart) / (24*3600*1000)) + 1));
       const resetDate   = new Date(windowEnd);
@@ -560,7 +771,16 @@ async function refresh(){
       document.getElementById('d7-range').textContent = 'waiting for data…';
     }
 
-    renderGraphs(s.daily_buckets||{}, c.limit_d7||10000000, c.warn_at, c.stop_at, s.seven_day_resets_at||null, s.seven_day_pct??null, (s.windows&&s.windows.d7)||null);
+    renderGraphs(
+      s.device_buckets || null,
+      s.daily_buckets  || {},
+      c.limit_d7       || 10000000,
+      c.warn_at, c.stop_at,
+      s.seven_day_resets_at || null,
+      s.seven_day_pct ?? null,
+      (s.windows && s.windows.d7) || null
+    );
+
     setWarn(c.warn_at, false); setStop(c.stop_at, false);
     if(!_limDirty){
       document.getElementById('lh5').value  = c.limit_h5;
@@ -568,7 +788,31 @@ async function refresh(){
       document.getElementById('ld7').value  = c.limit_d7;
       document.getElementById('ld30').value = c.limit_d30;
     }
+
+    // Populate GitHub PAT and device labels (only if user is not editing)
+    if(!_limDirty){
+      const patEl = document.getElementById('github-pat');
+      const tog = document.getElementById('multi-toggle');
+      if(tog){ tog.checked = !!c.multi_user; _showMultiSection(!!c.multi_user); }
+      if(patEl && !patEl.dataset.dirty) patEl.value = c.github_pat || '';
+      _renderDeviceLabels(c.devices || {}, c.gists || {}, s.device_names || {});
+    }
   }catch(e){ console.error('refresh failed:', e); }
+}
+
+function _renderDeviceLabels(devices, gists, device_names){
+  const container = document.getElementById('device-labels-inputs');
+  if(!container) return;
+  // Build set of all known hostnames: local + gist keys + device_names keys
+  const allHosts = new Set([...Object.keys(gists), ...Object.keys(device_names)]);
+  if(allHosts.size === 0){ container.innerHTML = '<div style="font-size:.7rem;color:#484f58">No remote devices connected yet.</div>'; return; }
+  container.innerHTML = [...allHosts].map(h => {
+    const label = devices[h] || device_names[h] || h;
+    return `<div class="lim-field">
+      <label>${h}</label>
+      <input class="lim-in device-label-in" data-host="${h}" value="${label}" placeholder="${h}" oninput="_limDirty=true">
+    </div>`;
+  }).join('');
 }
 
 function setWarn(v,val=true){ v=parseInt(v); document.getElementById('ws').value=v; document.getElementById('wi').value=v; document.getElementById('warn-disp').textContent=v+'%'; cfg.warn_at=v; if(val)doValidate(); }
@@ -588,10 +832,27 @@ async function doSave(){
   if(!doValidate()) return;
   const btn=document.getElementById('save-btn'), msg=document.getElementById('save-msg');
   btn.disabled=true; btn.textContent='Saving…';
+
+  // Collect device labels
+  const deviceLabels = {};
+  document.querySelectorAll('.device-label-in').forEach(el => {
+    const host = el.dataset.host;
+    const val  = el.value.trim();
+    if(host && val) deviceLabels[host] = val;
+  });
+
+  const pat = (document.getElementById('github-pat')?.value || '').trim();
+
   try{
     const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({warn_at:cfg.warn_at,stop_at:cfg.stop_at,
-        limit_h5:cfg.limit_h5,limit_h24:cfg.limit_h24,limit_d7:cfg.limit_d7,limit_d30:cfg.limit_d30})});
+      body:JSON.stringify({
+        warn_at:cfg.warn_at, stop_at:cfg.stop_at,
+        limit_h5:cfg.limit_h5, limit_h24:cfg.limit_h24,
+        limit_d7:cfg.limit_d7, limit_d30:cfg.limit_d30,
+        github_pat: pat,
+        devices: deviceLabels,
+        multi_user: cfg.multi_user,
+      })});
     if(r.ok){
       btn.className='btn-save ok'; btn.textContent='✓ Saved';
       msg.textContent='Saved — menu bar updates on next Claude response';
@@ -608,9 +869,11 @@ async function doQuit(){
   document.body.innerHTML = '<div style="text-align:center;padding:60px;color:#8b949e;font-family:system-ui">Menu bar app stopped.<br><br><small>Relaunch from terminal or login again.</small></div>';
 }
 
-// ── dual graph helpers ────────────────────────────────────────────────────────
+// ── graph constants ───────────────────────────────────────────────────────────
 const GW=240,GH=150,GPL=4,GPR=4,GPT=10,GPB=4;
 const GplotW=GW-GPL-GPR, GplotH=GH-GPT-GPB;
+
+const DEVICE_COLORS = ['#58a6ff','#bc8cff','#f0883e','#3fb950','#d29922','#f85149'];
 
 function _cubicPath(pts){
   let d=`M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
@@ -621,11 +884,8 @@ function _cubicPath(pts){
   return d;
 }
 
-const _COLOR={safe:'#3fb950',warn:'#d29922',danger:'#f85149'};
 const _cls=(p,w,s)=>p>=s?'danger':p>=w?'warn':'safe';
-const _fmtM=n=>n>=1e6?(n/1e6).toFixed(2)+'M':n>=1000?(n/1000).toFixed(0)+'K':String(n);
-
-let _g1hi=null, _g2hi=null;
+const _fmtM=n=>n>=1e6?(n/1e6).toFixed(2)+'M':n>=1000?(n/1000).toFixed(0)+'K':String(Math.round(n));
 
 function _buildSlots(daily, seven_day_resets_at){
   const allPast = Object.keys(daily).sort();
@@ -654,171 +914,278 @@ function _xlabels(allDays, pastKeys, hoverKey){
     const d = new Date(k+'T00:00:00Z');
     const label = isToday ? 'Today' : d.toLocaleDateString('en-US',{weekday:'short'});
     const sub   = d.toLocaleDateString('en-US',{month:'short',day:'numeric'});
-    const cls   = isToday ? 'g-today' : (isHover ? 'g-hl' : '');
+    const c     = isToday ? 'g-today' : (isHover ? 'g-hl' : '');
     const style = isPast ? '' : 'opacity:.28';
-    return `<span class="${cls}" style="${style}">${label}<br><span style="font-size:.46rem">${sub.split(' ')[1]}</span></span>`;
+    return `<span class="${c}" style="${style}">${label}<br><span style="font-size:.46rem">${sub.split(' ')[1]}</span></span>`;
   }).join('');
 }
 
-function _buildDayPts(daily, limit_d7, warn_at, stop_at, seven_day_resets_at){
-  const {allDays, pastKeys} = _buildSlots(daily, seven_day_resets_at);
-  if(!pastKeys.length) return [];
-  const dailyAlloc = limit_d7 / 7;
-  const maxY = dailyAlloc * 1.35;
-  return pastKeys.map(k=>{
-    const tok = daily[k]||0;
-    const pct = dailyAlloc ? tok/dailyAlloc*100 : 0;
-    const isToday = k === pastKeys[pastKeys.length-1];
-    const d = new Date(k+'T00:00:00Z');
-    return {
-      x: _xOf(k, allDays),
-      y: GPT + GplotH*(1-Math.min(tok,maxY)/maxY),
-      tok, pct, isToday, allDays, pastKeys,
-      label: isToday ? 'Today' : d.toLocaleDateString('en-US',{weekday:'short'}),
-      sub: d.toLocaleDateString('en-US',{month:'short',day:'numeric'}),
-      maxY, dailyAlloc
-    };
-  });
+function _getDeviceOrder(device_buckets){
+  const all = new Set();
+  Object.values(device_buckets).forEach(d => Object.keys(d).forEach(k => all.add(k)));
+  return [...all].sort();
 }
 
-function _buildCumPts(daily, limit_d7, warn_at, stop_at, seven_day_resets_at, windows_d7){
-  const {allDays, pastKeys} = _buildSlots(daily, seven_day_resets_at);
-  if(!pastKeys.length) return [];
-  const maxY = limit_d7 * 1.08;
-  // Scale daily bucket totals to match the authoritative windows.d7 rolling total
-  const rawTotal = pastKeys.reduce((s,k)=>s+(daily[k]||0), 0);
-  const scale = (windows_d7 && rawTotal > 0) ? windows_d7 / rawTotal : 1;
-  let cum=0;
-  return pastKeys.map(k=>{
-    cum += (daily[k]||0) * scale;
-    const pct = limit_d7 ? cum/limit_d7*100 : 0;
-    const isToday = k === pastKeys[pastKeys.length-1];
-    const d = new Date(k+'T00:00:00Z');
-    return {
-      x: _xOf(k, allDays),
-      y: GPT + GplotH*(1-cum/maxY),
-      cum, pct, isToday, allDays, pastKeys,
-      label: isToday ? 'Today' : d.toLocaleDateString('en-US',{weekday:'short'}),
-      sub: d.toLocaleDateString('en-US',{month:'short',day:'numeric'}),
-      maxY
-    };
-  });
-}
+// ── module-level graph state ──────────────────────────────────────────────────
+let _g_state = null;   // { device_buckets, allDays, pastKeys, limit_d7, warn_at, stop_at }
+let _g1hoverDay = null;
+let _g2hoverDay = null;
 
-function _drawDaily(pts, hoverIdx, warn_at, stop_at){
+// ── stacked bar: Daily Usage ──────────────────────────────────────────────────
+function _drawStackedBars(){
   const svg = document.getElementById('g-svg1');
-  if(!svg||!pts.length) return;
-  const lc = _COLOR[_cls(Math.max(...pts.map(p=>p.pct)), warn_at, stop_at)];
-  const refY = GPT + GplotH*(1 - pts[0].dailyAlloc/pts[0].maxY);
-  const linePath = _cubicPath(pts);
-  const areaPath = linePath+` L${pts[pts.length-1].x},${GPT+GplotH} L${pts[0].x},${GPT+GplotH} Z`;
-  svg.innerHTML=`
-    <defs><linearGradient id="dg1" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="${lc}" stop-opacity="0.4"/>
-      <stop offset="85%" stop-color="${lc}" stop-opacity="0.04"/>
-      <stop offset="100%" stop-color="${lc}" stop-opacity="0"/>
-    </linearGradient></defs>
-    <line x1="${GPL}" y1="${refY}" x2="${GPL+GplotW}" y2="${refY}" stroke="#fff" stroke-opacity="0.07" stroke-width="1" stroke-dasharray="3 3"/>
-    <path d="${areaPath}" fill="url(#dg1)"/>
-    <path d="${linePath}" fill="none" stroke="${lc}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    ${hoverIdx!=null?`<line x1="${pts[hoverIdx].x}" y1="${GPT}" x2="${pts[hoverIdx].x}" y2="${GPT+GplotH}" stroke="#fff" stroke-opacity="0.1" stroke-width="1"/>`:''}
-    ${pts.map((p,i)=>{const c=_cls(p.pct,warn_at,stop_at),big=i===hoverIdx;return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${big?5:p.isToday?3.5:2.5}" fill="${p.isToday&&!big?'#58a6ff':_COLOR[c]}" stroke="#161b22" stroke-width="1.5"/>`;}).join('')}
-  `;
-  const allDays1 = pts[0].allDays, pastKeys1 = pts[0].pastKeys;
-  const hoverKey1 = hoverIdx!=null ? pastKeys1[hoverIdx] : null;
-  document.getElementById('g-xl1').style.gridTemplateColumns=`repeat(${allDays1.length},1fr)`;
-  document.getElementById('g-xl1').innerHTML = _xlabels(allDays1, pastKeys1, hoverKey1);
+  if(!svg || !_g_state) return;
+  const { device_buckets, allDays, pastKeys, limit_d7, warn_at, stop_at } = _g_state;
+  if(!pastKeys.length) return;
+
+  const devices   = _getDeviceOrder(device_buckets);
+  const dailyAlloc = limit_d7 / 7;
+  const maxY      = dailyAlloc * 1.35;
+  const refY      = GPT + GplotH * (1 - dailyAlloc / maxY);
+  const BAR_W     = Math.min(22, GplotW / allDays.length * 0.65);
+
+  let html = `<line x1="${GPL}" y1="${refY.toFixed(1)}" x2="${GPL+GplotW}" y2="${refY.toFixed(1)}" stroke="#fff" stroke-opacity="0.07" stroke-width="1" stroke-dasharray="3 3"/>`;
+
+  if(_g1hoverDay){
+    const hx = _xOf(_g1hoverDay, allDays);
+    html += `<line x1="${hx.toFixed(1)}" y1="${GPT}" x2="${hx.toFixed(1)}" y2="${GPT+GplotH}" stroke="#fff" stroke-opacity="0.1" stroke-width="1"/>`;
+  }
+
+  pastKeys.forEach(day => {
+    const dayData = device_buckets[day] || {};
+    const cx      = _xOf(day, allDays);
+    const isHover = day === _g1hoverDay;
+    let cumTok    = 0;
+
+    devices.forEach((dev, di) => {
+      const tok = dayData[dev] || 0;
+      if(tok === 0) return;
+      const y1    = GPT + GplotH * (1 - Math.min((cumTok + tok) / maxY, 1));
+      const y2    = GPT + GplotH * (1 - Math.min(cumTok / maxY, 1));
+      const h     = Math.max(1, y2 - y1);
+      const color = DEVICE_COLORS[di % DEVICE_COLORS.length];
+      html += `<rect x="${(cx - BAR_W/2).toFixed(1)}" y="${y1.toFixed(1)}" width="${BAR_W.toFixed(1)}" height="${h.toFixed(1)}" fill="${color}" opacity="${isHover?1:0.82}" rx="2"/>`;
+      cumTok += tok;
+    });
+  });
+
+  svg.innerHTML = html;
+
+  const xl = document.getElementById('g-xl1');
+  xl.style.gridTemplateColumns = `repeat(${allDays.length},1fr)`;
+  xl.innerHTML = _xlabels(allDays, pastKeys, _g1hoverDay);
+  _renderLegend('g-legend1', devices);
 }
 
-function _drawBurn(pts, hoverIdx, warn_at, stop_at, limit_d7){
+// ── multi-line: 7-Day Burn ────────────────────────────────────────────────────
+function _drawMultiBurn(){
   const svg = document.getElementById('g-svg2');
-  if(!svg||!pts.length) return;
-  const lc  = _COLOR[_cls(pts[pts.length-1].pct, warn_at, stop_at)];
-  const maxY= pts[0].maxY;
-  const linePath = _cubicPath(pts);
-  const yAxis = [0,25,50,75,100].map(pct=>{
+  if(!svg || !_g_state) return;
+  const { device_buckets, allDays, pastKeys, limit_d7, warn_at, stop_at } = _g_state;
+  if(!pastKeys.length) return;
+
+  const { seven_day_pct, windows_d7 } = _g_state;
+  const devices = _getDeviceOrder(device_buckets);
+  const maxY    = limit_d7 * 1.08;
+
+  // Compute scaling factor so the last point aligns with the official 7-day percentage.
+  // daily_buckets cumulative can differ from windows.d7 (rolling vs calendar days).
+  const rawTotal = pastKeys.reduce((s, day) =>
+    s + Object.values(device_buckets[day] || {}).reduce((a, v) => a + v, 0), 0);
+  const officialTotal = seven_day_pct != null ? seven_day_pct / 100 * limit_d7
+    : (windows_d7 || rawTotal);
+  const scale = rawTotal > 0 ? officialTotal / rawTotal : 1;
+
+  const yAxis = [0,25,50,75,100].map(pct => {
     const y = GPT + GplotH*(1 - pct/100*(limit_d7/maxY));
-    return `<text x="${GPL-2}" y="${y+3}" fill="#484f58" font-size="8" font-family="-apple-system,sans-serif" text-anchor="end">${pct}%</text>
-    <line x1="${GPL}" y1="${y}" x2="${GPL+GplotW}" y2="${y}" stroke="#fff" stroke-opacity="${pct===100?0.14:0.05}" stroke-width="1" stroke-dasharray="${pct===100?'4 4':'2 4'}"/>`;
+    return `<text x="${GPL-2}" y="${(y+3).toFixed(1)}" fill="#484f58" font-size="8" font-family="-apple-system,sans-serif" text-anchor="end">${pct}%</text>
+    <line x1="${GPL}" y1="${y.toFixed(1)}" x2="${GPL+GplotW}" y2="${y.toFixed(1)}" stroke="#fff" stroke-opacity="${pct===100?0.14:0.05}" stroke-width="1" stroke-dasharray="${pct===100?'4 4':'2 4'}"/>`;
   }).join('');
-  const allDays2 = pts[0].allDays;
-  const lastPt = pts[pts.length-1];
-  const futureDash = allDays2.length > pts.length
-    ? `<line x1="${lastPt.x.toFixed(1)}" y1="${lastPt.y.toFixed(1)}" x2="${_xOf(allDays2[allDays2.length-1], allDays2).toFixed(1)}" y2="${lastPt.y.toFixed(1)}" stroke="#484f58" stroke-width="1.5" stroke-dasharray="3 4" opacity="0.5"/>`
-    : '';
-  svg.innerHTML=`
-    ${yAxis}
-    ${futureDash}
-    <path d="${linePath}" fill="none" stroke="${lc}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    ${hoverIdx!=null?`<line x1="${pts[hoverIdx].x}" y1="${GPT}" x2="${pts[hoverIdx].x}" y2="${GPT+GplotH}" stroke="#fff" stroke-opacity="0.1" stroke-width="1"/>`:''}
-    ${pts.map((p,i)=>{const c=_cls(p.pct,warn_at,stop_at),big=i===hoverIdx;return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${big?5:p.isToday?3.5:2.5}" fill="${p.isToday&&!big?'#58a6ff':_COLOR[c]}" stroke="#161b22" stroke-width="1.5"/>`;}).join('')}
-  `;
-  const pastKeys2 = pts[0].pastKeys;
-  const hoverKey2 = hoverIdx!=null ? pastKeys2[hoverIdx] : null;
-  document.getElementById('g-xl2').style.gridTemplateColumns=`repeat(${allDays2.length},1fr)`;
-  document.getElementById('g-xl2').innerHTML = _xlabels(allDays2, pastKeys2, hoverKey2);
-}
 
-function _attachGraphHover(svgId, getPts, calloutId, dayId, valId, getHi, setHi, renderFn, isDaily, warn_at, stop_at){
-  const el=document.getElementById(svgId);
-  if(!el) return;
-  el.addEventListener('mousemove',e=>{
-    const pts=getPts(); if(!pts||!pts.length) return;
-    const rect=el.getBoundingClientRect();
-    const mx=(e.clientX-rect.left)/rect.width*GW;
-    let best=0,bestDx=Infinity;
-    pts.forEach((p,i)=>{const dx=Math.abs(p.x-mx);if(dx<bestDx){bestDx=dx;best=i;}});
-    if(best!==getHi()){
-      setHi(best);
-      const p=pts[best], c=_cls(p.pct,warn_at,stop_at);
-      document.getElementById(calloutId).style.opacity='1';
-      document.getElementById(dayId).textContent=p.isToday?'Today':p.label+', '+p.sub;
-      const valEl=document.getElementById(valId);
-      valEl.textContent = isDaily
-        ? _fmtM(p.tok)+' ('+p.pct.toFixed(1)+'% of daily)'
-        : _fmtM(p.cum)+' total ('+p.pct.toFixed(1)+'%)';
-      valEl.className=c;
-      renderFn();
+  let lines = '';
+
+  if(_g2hoverDay){
+    const hx = _xOf(_g2hoverDay, allDays);
+    lines += `<line x1="${hx.toFixed(1)}" y1="${GPT}" x2="${hx.toFixed(1)}" y2="${GPT+GplotH}" stroke="#fff" stroke-opacity="0.1" stroke-width="1"/>`;
+  }
+
+  devices.forEach((dev, di) => {
+    const color = DEVICE_COLORS[di % DEVICE_COLORS.length];
+    let cum     = 0;
+    const pts   = pastKeys.map(day => {
+      cum += (device_buckets[day] || {})[dev] || 0;
+      const scaledCum = cum * scale;
+      return { x: _xOf(day, allDays), y: GPT + GplotH*(1 - Math.min(scaledCum/maxY,1)), cum: scaledCum, day };
+    });
+
+    if(pts.length >= 2){
+      lines += `<path d="${_cubicPath(pts)}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`;
     }
+
+    // Future dashed extension
+    if(allDays.length > pastKeys.length && pts.length > 0){
+      const last    = pts[pts.length-1];
+      const futureX = _xOf(allDays[allDays.length-1], allDays);
+      lines += `<line x1="${last.x.toFixed(1)}" y1="${last.y.toFixed(1)}" x2="${futureX.toFixed(1)}" y2="${last.y.toFixed(1)}" stroke="${color}" stroke-width="1" stroke-dasharray="3 4" opacity="0.4"/>`;
+    }
+
+    // Dots
+    pts.forEach(p => {
+      const isHover = p.day === _g2hoverDay;
+      const isToday = p.day === pastKeys[pastKeys.length-1];
+      const r       = isHover ? 5 : (isToday ? 3.5 : 2.5);
+      lines += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${color}" stroke="#161b22" stroke-width="1.5"/>`;
+    });
   });
-  el.addEventListener('mouseleave',()=>{
-    setHi(null);
-    document.getElementById(calloutId).style.opacity='0';
-    renderFn();
-  });
+
+  svg.innerHTML = yAxis + lines;
+
+  const xl = document.getElementById('g-xl2');
+  xl.style.gridTemplateColumns = `repeat(${allDays.length},1fr)`;
+  xl.innerHTML = _xlabels(allDays, pastKeys, _g2hoverDay);
+  _renderLegend('g-legend2', devices);
 }
 
-let _g1pts=null, _g2pts=null, _g_wa=50, _g_sa=60, _g_ld7=10000000;
+// ── legend ────────────────────────────────────────────────────────────────────
+function _renderLegend(id, devices){
+  const el = document.getElementById(id);
+  if(!el) return;
+  if(devices.length <= 1){ el.innerHTML = ''; return; }
+  el.innerHTML = devices.map((dev, i) =>
+    `<span style="display:inline-flex;align-items:center;gap:4px;font-size:.58rem;color:#8b949e">` +
+    `<span style="width:7px;height:7px;border-radius:50%;background:${DEVICE_COLORS[i%DEVICE_COLORS.length]};flex-shrink:0"></span>${dev}</span>`
+  ).join('');
+}
 
-function renderGraphs(daily, limit_d7, warn_at, stop_at, seven_day_resets_at, seven_day_pct, windows_d7){
-  if(!daily||Object.keys(daily).length===0) return;
-  _g_wa=warn_at; _g_sa=stop_at; _g_ld7=limit_d7;
-  _g1pts = _buildDayPts(daily, limit_d7, warn_at, stop_at, seven_day_resets_at);
-  _g2pts = _buildCumPts(daily, limit_d7, warn_at, stop_at, seven_day_resets_at, windows_d7);
-  if(!_g1pts.length || !_g2pts.length) return;
+// ── hover ─────────────────────────────────────────────────────────────────────
+function _attachMultiHover(){
+  // Daily Usage bars
+  const s1 = document.getElementById('g-svg1');
+  if(s1){
+    s1.addEventListener('mousemove', e => {
+      if(!_g_state || !_g_state.pastKeys.length) return;
+      const { device_buckets, allDays, pastKeys, limit_d7, warn_at, stop_at } = _g_state;
+      const rect = s1.getBoundingClientRect();
+      const mx   = (e.clientX - rect.left) / rect.width * GW;
+      let bestDay = null, bestDx = Infinity;
+      pastKeys.forEach(day => { const dx = Math.abs(_xOf(day, allDays) - mx); if(dx < bestDx){ bestDx=dx; bestDay=day; } });
+      if(bestDay === _g1hoverDay) return;
+      _g1hoverDay = bestDay;
 
-  const peak = Math.max(..._g1pts.map(p=>p.tok));
-  const peakPct = _g1pts[0].dailyAlloc ? peak/_g1pts[0].dailyAlloc*100 : 0;
-  const peakEl = document.getElementById('g1-peak');
-  if(peakEl){ peakEl.textContent=_fmtM(peak); peakEl.className='gc-val '+_cls(peakPct,warn_at,stop_at); }
+      const devices  = _getDeviceOrder(device_buckets);
+      const dayData  = device_buckets[bestDay] || {};
+      const total    = devices.reduce((s,d) => s+(dayData[d]||0), 0);
+      const dailyAlloc = limit_d7 / 7;
+      const d        = new Date(bestDay+'T00:00:00Z');
+      const isToday  = bestDay === pastKeys[pastKeys.length-1];
+      document.getElementById('g1-day').textContent = isToday ? 'Today' : d.toLocaleDateString('en-US',{weekday:'short'})+', '+d.toLocaleDateString('en-US',{month:'short',day:'numeric'});
 
-  // Use official 7-day pct if available, else windows.d7, else cumulative from daily buckets
+      const valEl = document.getElementById('g1-val');
+      if(devices.length > 1){
+        valEl.innerHTML = devices.map((dev,di) => {
+          const tok = dayData[dev]||0;
+          if(!tok) return '';
+          return `<span style="color:${DEVICE_COLORS[di%DEVICE_COLORS.length]}">${dev}: ${_fmtM(tok)}</span>`;
+        }).filter(Boolean).join(' · ') + (total ? ` <span style="color:#8b949e">(${_fmtM(total)} total)</span>` : '');
+      } else {
+        const pct = dailyAlloc ? total/dailyAlloc*100 : 0;
+        valEl.textContent = _fmtM(total)+' ('+pct.toFixed(1)+'% of daily)';
+      }
+      document.getElementById('g1-callout').style.opacity = '1';
+      _drawStackedBars();
+    });
+    s1.addEventListener('mouseleave', () => {
+      _g1hoverDay = null;
+      document.getElementById('g1-callout').style.opacity = '0';
+      _drawStackedBars();
+    });
+  }
+
+  // 7-Day Burn lines
+  const s2 = document.getElementById('g-svg2');
+  if(s2){
+    s2.addEventListener('mousemove', e => {
+      if(!_g_state || !_g_state.pastKeys.length) return;
+      const { device_buckets, allDays, pastKeys, limit_d7, warn_at, stop_at } = _g_state;
+      const rect = s2.getBoundingClientRect();
+      const mx   = (e.clientX - rect.left) / rect.width * GW;
+      let bestDay = null, bestDx = Infinity;
+      pastKeys.forEach(day => { const dx = Math.abs(_xOf(day, allDays) - mx); if(dx < bestDx){ bestDx=dx; bestDay=day; } });
+      if(bestDay === _g2hoverDay) return;
+      _g2hoverDay = bestDay;
+
+      const devices = _getDeviceOrder(device_buckets);
+      const d       = new Date(bestDay+'T00:00:00Z');
+      const isToday = bestDay === pastKeys[pastKeys.length-1];
+      document.getElementById('g2-day').textContent = isToday ? 'Today' : d.toLocaleDateString('en-US',{weekday:'short'})+', '+d.toLocaleDateString('en-US',{month:'short',day:'numeric'});
+
+      const valEl = document.getElementById('g2-val');
+      const { seven_day_pct: sdp, windows_d7: wd7 } = _g_state;
+      const rawTot = pastKeys.reduce((s, dk) => s + Object.values(device_buckets[dk]||{}).reduce((a,v)=>a+v,0), 0);
+      const offTot = sdp != null ? sdp/100*limit_d7 : (wd7 || rawTot);
+      const hoverScale = rawTot > 0 ? offTot / rawTot : 1;
+      if(devices.length > 1){
+        // Cumulative per device up to this day
+        valEl.innerHTML = devices.map((dev, di) => {
+          let cum = 0;
+          for(const dk of pastKeys){ cum += (device_buckets[dk]||{})[dev]||0; if(dk===bestDay) break; }
+          const pct = limit_d7 ? cum*hoverScale/limit_d7*100 : 0;
+          return `<span style="color:${DEVICE_COLORS[di%DEVICE_COLORS.length]}">${dev}: ${_fmtM(cum*hoverScale)} (${pct.toFixed(1)}%)</span>`;
+        }).join(' · ');
+      } else {
+        let cum = 0;
+        for(const dk of pastKeys){ cum += Object.values(device_buckets[dk]||{}).reduce((s,v)=>s+v,0); if(dk===bestDay) break; }
+        const pct = limit_d7 ? cum*hoverScale/limit_d7*100 : 0;
+        valEl.textContent = _fmtM(cum*hoverScale)+' total ('+pct.toFixed(1)+'%)';
+      }
+      document.getElementById('g2-callout').style.opacity = '1';
+      _drawMultiBurn();
+    });
+    s2.addEventListener('mouseleave', () => {
+      _g2hoverDay = null;
+      document.getElementById('g2-callout').style.opacity = '0';
+      _drawMultiBurn();
+    });
+  }
+}
+
+// ── renderGraphs ──────────────────────────────────────────────────────────────
+function renderGraphs(device_buckets, daily, limit_d7, warn_at, stop_at, seven_day_resets_at, seven_day_pct, windows_d7){
+  if(!daily || Object.keys(daily).length === 0) return;
+
+  const { allDays, pastKeys } = _buildSlots(daily, seven_day_resets_at);
+  if(!pastKeys.length) return;
+
+  // Build device_buckets from plain daily if no multi-device data yet
+  let db = device_buckets && Object.keys(device_buckets).length > 0 ? device_buckets : null;
+  if(!db){
+    db = {};
+    Object.entries(daily).forEach(([day, tok]) => { if(tok > 0) db[day] = {'This Device': tok}; });
+  }
+
+  _g_state = { device_buckets: db, allDays, pastKeys, limit_d7, warn_at, stop_at, seven_day_pct, windows_d7 };
+
+  // Peak
+  let peakTok = 0;
+  pastKeys.forEach(day => {
+    const tot = Object.values(db[day]||{}).reduce((s,v)=>s+v, 0);
+    if(tot > peakTok) peakTok = tot;
+  });
+  const dailyAlloc = limit_d7 / 7;
+  const peakPct    = dailyAlloc ? peakTok/dailyAlloc*100 : 0;
+  const peakEl     = document.getElementById('g1-peak');
+  if(peakEl){ peakEl.textContent = _fmtM(peakTok); peakEl.className = 'gc-val ' + _cls(peakPct, warn_at, stop_at); }
+
   const burnPct = seven_day_pct != null ? seven_day_pct
-                : (windows_d7 && limit_d7 ? windows_d7/limit_d7*100 : _g2pts[_g2pts.length-1].pct);
+    : (windows_d7 && limit_d7 ? windows_d7/limit_d7*100 : 0);
   const burnEl = document.getElementById('g2-pct');
-  if(burnEl){ burnEl.textContent=burnPct.toFixed(1)+'%'; burnEl.className='gc-val '+_cls(burnPct,warn_at,stop_at); }
+  if(burnEl){ burnEl.textContent = burnPct.toFixed(1)+'%'; burnEl.className = 'gc-val '+_cls(burnPct, warn_at, stop_at); }
 
-  _drawDaily(_g1pts, _g1hi, warn_at, stop_at);
-  _drawBurn (_g2pts, _g2hi, warn_at, stop_at, limit_d7);
+  _drawStackedBars();
+  _drawMultiBurn();
 }
 
-// attach hover once
-(function(){
-  function reRender(){ if(_g1pts)_drawDaily(_g1pts,_g1hi,_g_wa,_g_sa); if(_g2pts)_drawBurn(_g2pts,_g2hi,_g_wa,_g_sa,_g_ld7); }
-  _attachGraphHover('g-svg1',()=>_g1pts,'g1-callout','g1-day','g1-val',()=>_g1hi,v=>{_g1hi=v;},reRender,true,50,60);
-  _attachGraphHover('g-svg2',()=>_g2pts,'g2-callout','g2-day','g2-val',()=>_g2hi,v=>{_g2hi=v;},reRender,false,50,60);
-})();
-
+_attachMultiHover();
 refresh();
 setInterval(refresh, 15000);
 </script>
@@ -837,7 +1204,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(SETTINGS_HTML.encode())
             return
         elif self.path == "/api/state":
-            self._json(load_state())
+            state  = load_state()
+            config = load_config()
+            state["device_buckets"] = _get_device_buckets(state, config)
+            state["device_names"]   = _get_device_names(config)
+            self._json(state)
         elif self.path == "/api/config":
             self._json(load_config())
         else:
@@ -853,6 +1224,9 @@ class Handler(BaseHTTPRequestHandler):
                 stop = int(data["stop_at"])
                 if not (0 < warn < stop <= 100):
                     self.send_response(400); self.end_headers(); return
+
+                # Preserve fields managed by hook.py (gists dict)
+                existing = load_config()
                 cfg = {
                     "warn_at":    warn,
                     "stop_at":    stop,
@@ -860,21 +1234,30 @@ class Handler(BaseHTTPRequestHandler):
                     "limit_h24":  int(data.get("limit_h24",  2_000_000)),
                     "limit_d7":   int(data.get("limit_d7",   10_000_000)),
                     "limit_d30":  int(data.get("limit_d30",  35_000_000)),
+                    "github_pat": str(data.get("github_pat", existing.get("github_pat", ""))),
+                    "devices":    dict(data.get("devices",   existing.get("devices", {}))),
+                    "gists":            existing.get("gists", {}),          # never overwritten by dashboard
+                    "registry_gist_id": existing.get("registry_gist_id", ""),  # preserved from hook.py
+                    "multi_user":       bool(data.get("multi_user", existing.get("multi_user", False))),
                 }
                 save_config(cfg)
+                # Invalidate remote cache so new PAT/labels take effect promptly
+                with _remote_lock:
+                    _remote_cache["last_fetch"] = 0.0
                 self._respond(200, "application/json", b'{"ok":true}')
             except Exception:
                 self.send_response(400); self.end_headers()
         elif self.path == "/api/reset":
-            with open(STATE_FILE, "w") as f:
+            sf = _local_state_path()
+            with open(sf, "w") as f:
                 json.dump({"tokens_used": 0, "windows": {}, "last_updated": None}, f, indent=2)
             with open(RATE_FILE, "w") as f:
                 json.dump({}, f, indent=2)
             self._respond(200, "application/json", b'{"ok":true}')
         elif self.path == "/api/quit":
             self._respond(200, "application/json", b'{"ok":true}')
-            import threading
-            threading.Thread(target=rumps.quit_application, daemon=True).start()
+            import threading as _t
+            _t.Thread(target=rumps.quit_application, daemon=True).start()
         else:
             self.send_response(404); self.end_headers()
 
@@ -896,7 +1279,7 @@ class Handler(BaseHTTPRequestHandler):
         self._respond(200, "application/json", json.dumps(obj).encode())
 
     def log_message(self, *_):
-        pass  # silence access logs
+        pass
 
 # ─── Menu Bar App ────────────────────────────────────────────────────────────
 
@@ -934,40 +1317,35 @@ class TrackerApp(rumps.App):
         warn   = config.get("warn_at", 50)
         stop   = config.get("stop_at", 60)
 
-        # Prefer official rate-limit % from Claude Code's statusLine JSON.
-        # Falls back to token-counting when statusLine data isn't present
-        # (first message of session, or non-Pro plan without rate_limits).
         official_pct = state.get("official_pct")
         resets_at    = state.get("resets_at")
         now_ts       = datetime.now(timezone.utc).timestamp()
 
-        # Detect window transitions: when resets_at changes, the first
-        # official_pct written alongside it still carries the OLD window's
-        # number — discard it so we don't flash the previous high value.
         new_window = (resets_at is not None and
                       self._last_resets_at is not None and
                       resets_at != self._last_resets_at)
         if resets_at is not None:
             self._last_resets_at = resets_at
 
-        # Also discard if window has expired and hook hasn't fired yet
         reset_expired = bool(resets_at and now_ts > resets_at)
-        if new_window or reset_expired:
-            official_pct = None
 
-        if official_pct is not None and official_pct > 0:
-            pct   = min(100.0, float(official_pct))
-            total = 100
-            used  = pct
-        elif new_window or reset_expired:
-            # JSONL h5 is a rolling window — inflated right after billing reset
-            pct   = 0.0
-            total = config.get("limit_h5", 2_340_000)
-            used  = 0
+        # Priority: window expiry first, then official Anthropic %, then JSONL fallback.
+        # official_pct == 0.0 is a valid reading (fresh billing window) — not "no data".
+        if reset_expired or new_window:
+            pct          = 0.0
+            total        = config.get("limit_h5", 2_340_000)
+            used         = 0
+            has_official = False
+        elif official_pct is not None:
+            pct          = min(100.0, float(official_pct))
+            total        = 100
+            used         = pct
+            has_official = True
         else:
-            total = config.get("limit_h5", 2_340_000)
-            used  = (state.get("windows", {}).get("h5") or state.get("tokens_used") or 0)
-            pct   = min(100.0, used / total * 100) if total else 0.0
+            total        = config.get("limit_h5", 2_340_000)
+            used         = (state.get("windows", {}).get("h5") or state.get("tokens_used") or 0)
+            pct          = min(100.0, used / total * 100) if total else 0.0
+            has_official = False
 
         self._in_danger = pct >= stop
         if pct != self._last_pct or warn != self._warn or stop != self._stop:
@@ -975,7 +1353,6 @@ class TrackerApp(rumps.App):
             if icon_path:
                 self.icon     = icon_path
                 self.template = use_template
-                # Title: clean percentage; badge only on threshold
                 if pct >= stop:
                     self.title = f"{pct:.0f}% ⛔"
                 elif pct >= warn:
@@ -983,12 +1360,11 @@ class TrackerApp(rumps.App):
                 else:
                     self.title = f"{pct:.0f}%"
             else:
-                # PIL unavailable — unicode bar fallback
                 filled = round(pct / 100 * 10)
                 bar    = "█" * filled + "░" * (10 - filled)
                 suffix = " ⛔" if pct >= stop else (" ⚠" if pct >= warn else "")
                 self.title = f"▕{bar}▏{pct:.0f}%{suffix}"
-        if official_pct is not None:
+        if has_official:
             tok_used = (state.get("windows", {}).get("h5") or state.get("tokens_used") or 0)
             self._usage_item.title = f"5h: {pct:.1f}%  ({tok_used:,} tokens)"
         else:
@@ -1001,7 +1377,6 @@ class TrackerApp(rumps.App):
             except Exception:
                 pass
 
-        # Threshold crossing alerts (only on crossing, not every tick)
         actual_used  = state.get("windows", {}).get("h5") or state.get("tokens_used") or 0
         actual_limit = config.get("limit_h5", 3_454_000)
         if 0 <= self._last_pct < warn <= pct:
@@ -1024,7 +1399,6 @@ class TrackerApp(rumps.App):
         self._last_pct = pct
 
     def _pulse_tick(self, _):
-        """Toggles danger-state pulse every 1.5 s without a full data reload."""
         if not self._in_danger:
             return
         _pulse_bright[0] = not _pulse_bright[0]
@@ -1041,7 +1415,8 @@ class TrackerApp(rumps.App):
         subprocess.Popen(["open", f"http://localhost:{PORT}"])
 
     def _reset(self, _):
-        with open(STATE_FILE, "w") as f:
+        sf = _local_state_path()
+        with open(sf, "w") as f:
             json.dump({"tokens_used": 0, "tokens_left": None,
                        "last_updated": None}, f, indent=2)
         self._last_pct = -1.0

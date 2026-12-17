@@ -9,7 +9,11 @@ from datetime import datetime, timezone
 
 BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
 RATE_FILE  = os.path.join(BASE_DIR, "rate_state.json")   # this script owns this file
-STATE_FILE = os.path.join(BASE_DIR, "state.json")         # read-only here (token windows)
+import socket as _socket
+_HOSTNAME  = _socket.gethostname()
+STATE_FILE = os.path.join(BASE_DIR, f"state_{_HOSTNAME}.json")  # read-only here (token windows)
+if not os.path.exists(STATE_FILE):
+    STATE_FILE = os.path.join(BASE_DIR, "state.json")  # legacy fallback
 
 def main():
     try:
@@ -29,9 +33,10 @@ def main():
     ctx_pct       = cw.get("used_percentage")
 
     if official_pct is None:
-        # No rate-limit data in this call — only mark stale if existing data is
-        # older than 10 minutes, so frequent no-data calls don't overwrite fresh
-        # data written by the claude -p /usage hook.
+        # No rate-limit data in this call — keep existing data, only add stale flag.
+        # Preserving official_pct / resets_at prevents a jarring drop to the JSONL
+        # fallback. The window-expiry guard in app.py will discard stale official_pct
+        # once resets_at passes, so the percentage still resets correctly.
         try:
             with open(RATE_FILE) as f:
                 existing = json.load(f)
@@ -39,11 +44,12 @@ def main():
             if updated_at:
                 from datetime import timezone as _tz
                 age = (datetime.now(_tz.utc) - datetime.fromisoformat(updated_at)).total_seconds()
-                if age < 600:  # keep existing data if fresher than 10 minutes
+                if age < 600:  # fresh enough — leave file untouched
                     return
+            # Stale: keep all existing fields, just mark as stale
+            stale = {**existing, "stale": True, "updated_at": datetime.now(timezone.utc).isoformat()}
         except Exception:
-            pass
-        stale = {"stale": True, "updated_at": datetime.now(timezone.utc).isoformat()}
+            stale = {"stale": True, "updated_at": datetime.now(timezone.utc).isoformat()}
         fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
         try:
             with os.fdopen(fd, "w") as f:

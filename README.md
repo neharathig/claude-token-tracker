@@ -1,6 +1,6 @@
 # Claude Token Tracker
 
-A macOS menu bar app that tracks your Claude Code token usage in real time — with a live activity ring icon, colour-coded warnings, and a web dashboard.
+A macOS menu bar app that tracks your Claude Code token usage in real time — with a live activity ring icon, colour-coded warnings, a web dashboard, and optional **multi-device sync** so you can see usage across all your machines in one place.
 
 ![Safe](https://img.shields.io/badge/status-safe-3fb950) ![Warning](https://img.shields.io/badge/status-warning-d29922) ![Danger](https://img.shields.io/badge/status-danger-f85149)
 
@@ -41,6 +41,7 @@ I kept hitting Claude Code rate limits mid-session with no warning — Claude wo
 - **7-day graphs** — two side-by-side charts: a daily usage curve showing how heavy each individual day was, and a cumulative burn curve that climbs toward the 7-day limit so you can see your burn pace at a glance. Hover either chart for per-day details.
 - **Auto-calibrating limits** — the 7-day, 24-hour, and 30-day limits are back-calculated from Anthropic's official percentage and your actual token counts, so they stay accurate without manual configuration.
 - **Threshold alerts** — macOS notifications + sound when you cross your warning or stop thresholds.
+- **Multi-device sync** *(optional)* — aggregate token usage from multiple machines into one dashboard using GitHub Gists as a lightweight sync layer.
 
 ---
 
@@ -123,8 +124,10 @@ app.py  ──► merges both files ──► menu bar + dashboard
 | File | Trigger | Writes | Contains |
 |------|---------|--------|----------|
 | `statusline_hook.py` | Every prompt (statusLine) | `rate_state.json` | Official 5h %, 7d %, reset timestamps, computed limits |
-| `hook.py` | Every Stop event | `state.json` | Rolling token counts for all 4 windows, per-day buckets for 7-day graphs, file parse cache |
+| `hook.py` | Every Stop event | `state.json`, `state_<hostname>.json` | Rolling token counts for all 4 windows, per-day buckets for 7-day graphs, file parse cache |
 | `app.py` | Runs continuously | — | Menu bar icon, web dashboard on port 8765 |
+
+In multi-device mode, `hook.py` additionally pushes `state_<hostname>.json` to a private GitHub Gist and registers the device in a shared registry Gist. `app.py` fetches all remote Gists in the background and merges them into the dashboard graphs.
 
 ---
 
@@ -153,8 +156,70 @@ Open **http://localhost:8765** or click **⚡ Open Dashboard** in the menu bar.
 | `limit_h24` | auto-computed | Derived as `limit_d7 ÷ 7` |
 | `limit_d7` | auto-computed | Back-calculated from official 7d % × actual token count |
 | `limit_d30` | auto-computed | Derived as `limit_d7 × 30/7` |
+| `multi_user` | `false` | Enable multi-device sync via GitHub Gists |
+| `github_pat` | `""` | GitHub Personal Access Token (needs `gist` scope) |
+| `devices` | `{}` | Map of `hostname → display label` for each device |
+| `gists` | `{}` | Auto-populated: `hostname → gist_id` for each device's state |
+| `registry_gist_id` | `""` | Auto-populated: shared registry Gist ID |
 
 > **Note:** `limit_h5` is intentionally not auto-computed. The 5-hour billing window resets at a fixed time, while `hook.py` uses a rolling window — dividing them produces an inflated value. Set `limit_h5` once from `/usage` in Claude Code and it stays correct.
+
+---
+
+## Multi-device sync
+
+The app supports aggregating token usage across multiple machines into a single dashboard. When enabled, the 7-day graphs show stacked bars per device so you can see which machine consumed what.
+
+### How it works
+
+Each device pushes its own `state.json` to a **private GitHub Gist** after every Claude Stop event. A shared **registry Gist** maps hostnames to their individual Gist IDs. The dashboard on any device fetches all other devices' Gists in the background (every 5 minutes) and merges them into the graph.
+
+```
+Device A (Work Mac)       Device B (Home Mac)
+    │                           │
+    └── hook.py ─► Gist A       └── hook.py ─► Gist B
+                     │                           │
+                     └──── Registry Gist ────────┘
+                                  │
+                          app.py on any device
+                          fetches all Gists ──► merged dashboard
+```
+
+### Setup (single device — default)
+
+No setup needed. The app runs in single-device mode by default (`multi_user: false`). The 7-day graphs show only your local machine's usage.
+
+### Setup (multi-device)
+
+**Step 1 — Create a GitHub Personal Access Token**
+
+Go to [GitHub → Settings → Developer settings → Personal access tokens](https://github.com/settings/tokens) and create a token with the **`gist`** scope. Copy it.
+
+**Step 2 — Enable multi-device sync in the dashboard**
+
+Open the dashboard at `http://localhost:8765`, scroll to **Multi-Device Sync**, toggle it on, and paste your PAT. Click **Save**.
+
+**Step 3 — Set a device label (optional)**
+
+The app uses your machine's hostname by default. To give it a friendlier name (e.g. "Work Mac"), add an entry in `config.json`:
+
+```json
+"devices": {
+  "Sauravs-MacBook-Pro.local": "Work Mac"
+}
+```
+
+**Step 4 — Repeat on each device**
+
+Install the app on every machine you want to track. Each device needs the same `github_pat` in `config.json` (or entered via the dashboard). The first time `hook.py` fires on a new device, it creates its Gist and registers itself in the shared registry automatically. No manual Gist setup needed.
+
+**Step 5 — View combined usage**
+
+Once all devices are registered, the dashboard on any machine shows stacked usage by device in the 7-day graphs. Data refreshes every 5 minutes in the background.
+
+> **Privacy:** Gists are created as **secret** (not public, not searchable), but anyone with the URL can read them. Do not share your PAT or registry Gist URL with untrusted parties.
+
+> **Rate limits:** The sync uses the GitHub Gists API, which has a generous rate limit (5,000 requests/hour per PAT) and is well within the 5-minute polling interval even with many devices.
 
 ---
 
@@ -181,6 +246,12 @@ claude-token-tracker/
 ├── hook_debug.log       # hook.py debug log (auto-truncated at 500 KB)
 ├── _icon_a.png          # Ping-pong icon slots for atomic menu bar updates
 └── _icon_b.png
+```
+
+In multi-device mode, `hook.py` also creates a device-specific state file:
+
+```
+state_<hostname>.json    # Per-device state file pushed to GitHub Gist
 ```
 
 ---
@@ -237,6 +308,9 @@ At the start of a fresh 5-hour window, Anthropic reports 0.0%. If taken at face 
 
 **Stale `official_pct` at session start**
 `rate_state.json` persists across sessions. If the 5-hour window has reset since the last session (i.e., `now > resets_at`), the saved `official_pct` is from the old window and would show an incorrectly high number. The app discards it and falls back to the JSONL token count until the first hook fires with fresh data.
+
+**GitHub Gists as a sync layer (multi-device)**
+The multi-device sync deliberately avoids a central server or database. Each device owns its own private Gist and writes to it independently. A shared "registry" Gist maps hostnames to their Gist IDs, so any device can discover all others without hardcoding IDs. This means no server costs, no auth infrastructure, and no single point of failure — the sync degrades gracefully if a device is offline or a Gist is unreachable. The trade-off is a 5-minute polling interval rather than real-time push; for token usage this is more than precise enough.
 
 ---
 
