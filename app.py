@@ -765,10 +765,14 @@ async function refresh(){
     setWin('d7',  w.d7||0,  c.limit_d7,  c.warn_at, c.stop_at, s.seven_day_pct ?? null, false);
     setWin('d30', w.d30||0, c.limit_d30, c.warn_at, c.stop_at, s.d30_est_pct   ?? null, true);
 
-    if(s.last_updated){
-      const d = new Date(s.last_updated);
-      const t = d.toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
-      document.getElementById('upd-time').textContent = 'Tokens last scanned at '+t;
+    {
+      // Newest of: token scan (last_updated) and official-% reading (updated_at)
+      const ts = [s.last_updated, s.updated_at].filter(Boolean).map(x => Date.parse(x)).filter(x => !isNaN(x));
+      if(ts.length){
+        const mins = Math.max(0, Math.floor((Date.now() - Math.max(...ts)) / 60000));
+        const ago  = mins < 1 ? 'just now' : mins < 60 ? mins+' min ago' : Math.floor(mins/60)+'h '+(mins%60)+'m ago';
+        document.getElementById('upd-time').textContent = 'Updated '+ago;
+      }
     }
 
     if(s.resets_at){
@@ -1399,13 +1403,16 @@ class TrackerApp(rumps.App):
             self._usage_item.title = f"5h: {pct:.1f}%  ({tok_used:,} tokens)"
         else:
             self._usage_item.title = f"Used: {used:,} / {total:,}  ({pct:.1f}%)"
-        lu = state.get("last_updated")
-        if lu:
+        stamps = []
+        for key in ("last_updated", "updated_at"):   # token scan / official-% reading
             try:
-                dt = datetime.fromisoformat(lu)
-                self._updated_item.title = f"Updated: {dt.strftime('%H:%M:%S')}"
+                stamps.append(datetime.fromisoformat(state[key]).timestamp())
             except Exception:
                 pass
+        if stamps:
+            mins = max(0, int((now_ts - max(stamps)) // 60))
+            ago  = "just now" if mins < 1 else (f"{mins} min ago" if mins < 60 else f"{mins // 60}h {mins % 60}m ago")
+            self._updated_item.title = f"Updated {ago}"
 
         actual_used  = state.get("windows", {}).get("h5") or state.get("tokens_used") or 0
         actual_limit = config.get("limit_h5", 3_454_000)
