@@ -15,7 +15,7 @@ echo '{"session_id":"test"}' | .venv/bin/python3 hook.py
 echo '{"rate_limits":{"five_hour":{"used_percentage":42.5,"resets_at":1234567890}}}' | .venv/bin/python3 statusline_hook.py
 
 # Restart the LaunchAgent (after code changes)
-launchctl unload ~/Library/LaunchAgents/com.$(id -un).claudetracker.plist && launchctl load ~/Library/LaunchAgents/com.$(id -un).claudetracker.plist
+for p in ~/Library/LaunchAgents/com.*.claudetracker.plist; do launchctl unload "$p"; launchctl load "$p"; done
 
 # Check LaunchAgent logs
 tail -f /tmp/claude_tracker_err.log
