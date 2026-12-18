@@ -913,21 +913,26 @@ const _cls=(p,w,s)=>p>=s?'danger':p>=w?'warn':'safe';
 const _fmtM=n=>n>=1e6?(n/1e6).toFixed(2)+'M':n>=1000?(n/1000).toFixed(0)+'K':String(Math.round(n));
 
 function _buildSlots(daily, seven_day_resets_at){
-  const allPast = Object.keys(daily).sort();
-  if(!seven_day_resets_at) return { allDays: allPast, pastKeys: allPast };
-  const windowStart = new Date((seven_day_resets_at - 7*24*3600) * 1000);
-  const startDate = windowStart.toISOString().slice(0,10);
+  // Always render exactly 7 calendar-day slots ending at the newest day we have
+  // data for (or today, whichever is later). Anchoring to the data - not to
+  // resets_at - guarantees every data point has a slot. A 7-day billing window
+  // that resets mid-day spans 8 calendar dates, so deriving slots from resets_at
+  // used to push "today" off the axis (x < 0).
+  const ymd = d => d.toISOString().slice(0,10);
+  const now = new Date();
+  const localToday = now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0');
+  const keys = Object.keys(daily).sort();
+  const last = keys.length && keys[keys.length-1] > localToday ? keys[keys.length-1] : localToday;
+  const endMs = Date.parse(last+'T00:00:00Z');
   const allDays = [];
-  for(let i=0; i<7; i++){
-    const d = new Date(windowStart.getTime() + i*24*3600*1000);
-    allDays.push(d.toISOString().slice(0,10));
-  }
-  const pastKeys = allPast.filter(k => k >= startDate);
+  for(let i=6; i>=0; i--) allDays.push(ymd(new Date(endMs - i*24*3600*1000)));
+  // Invariant: pastKeys is a subset of allDays, so _xOf never returns an off-axis x.
+  const pastKeys = keys.filter(k => allDays.includes(k));
   return { allDays, pastKeys };
 }
 
 function _xOf(key, allDays){
-  const i = allDays.indexOf(key);
+  const i = Math.max(0, allDays.indexOf(key));  // never draw outside the plot area
   return GPL + (allDays.length > 1 ? i*(GplotW/(allDays.length-1)) : GplotW/2);
 }
 
