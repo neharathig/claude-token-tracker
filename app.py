@@ -917,21 +917,31 @@ const _cls=(p,w,s)=>p>=s?'danger':p>=w?'warn':'safe';
 const _fmtM=n=>n>=1e6?(n/1e6).toFixed(2)+'M':n>=1000?(n/1000).toFixed(0)+'K':String(Math.round(n));
 
 function _buildSlots(daily, seven_day_resets_at){
-  // Always render exactly 7 calendar-day slots ending at the newest day we have
-  // data for (or today, whichever is later). Anchoring to the data - not to
-  // resets_at - guarantees every data point has a slot. A 7-day billing window
-  // that resets mid-day spans 8 calendar dates, so deriving slots from resets_at
-  // used to push "today" off the axis (x < 0).
+  // Always render exactly 7 calendar-day slots starting at the billing-window start;
+  // only days inside the current window (and not in the future) get data.
   const ymd = d => d.toISOString().slice(0,10);
   const now = new Date();
   const localToday = now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0');
   const keys = Object.keys(daily).sort();
-  const last = keys.length && keys[keys.length-1] > localToday ? keys[keys.length-1] : localToday;
-  const endMs = Date.parse(last+'T00:00:00Z');
+  const lastKey = keys.length && keys[keys.length-1] > localToday ? keys[keys.length-1] : localToday;
+  // Anchor the axis to the billing window start (resets_at - 7d, local date) so days
+  // from the previous window never appear. Without resets_at, fall back to the last 7 days.
+  let startMs;
+  let winStart = null;
+  if(seven_day_resets_at){
+    const s = new Date(seven_day_resets_at*1000 - 7*24*3600*1000);
+    winStart = s.getFullYear()+'-'+String(s.getMonth()+1).padStart(2,'0')+'-'+String(s.getDate()).padStart(2,'0');
+    startMs = Date.parse(winStart+'T00:00:00Z');
+    // If the newest data day falls past the 7 slots (window spans 8 dates), slide forward.
+    const lastMs = Date.parse(lastKey+'T00:00:00Z');
+    if(lastMs > startMs + 6*24*3600*1000) startMs = lastMs - 6*24*3600*1000;
+  } else {
+    startMs = Date.parse(lastKey+'T00:00:00Z') - 6*24*3600*1000;
+  }
   const allDays = [];
-  for(let i=6; i>=0; i--) allDays.push(ymd(new Date(endMs - i*24*3600*1000)));
+  for(let i=0; i<7; i++) allDays.push(ymd(new Date(startMs + i*24*3600*1000)));
   // Invariant: pastKeys is a subset of allDays, so _xOf never returns an off-axis x.
-  const pastKeys = keys.filter(k => allDays.includes(k));
+  const pastKeys = keys.filter(k => allDays.includes(k) && k <= localToday && (!winStart || k >= winStart));
   return { allDays, pastKeys };
 }
 
@@ -1345,9 +1355,34 @@ class TrackerApp(rumps.App):
         srv = HTTPServer(("localhost", PORT), Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
+    def _sync_shared_limits(self, config, state):
+        """Same Claude account on several devices: the official 7-day % covers ALL
+        devices, so back-calculate limits from combined tokens (local rolling d7 +
+        other devices' last 7 daily buckets). statusline_hook only sees local tokens."""
+        if not config.get("multi_user"):
+            return config
+        pct = state.get("seven_day_pct")
+        local_d7 = (state.get("windows") or {}).get("d7", 0)
+        if not pct or pct <= 2 or not local_d7:
+            return config
+        local_label = config.get("devices", {}).get(_LOCAL_HOSTNAME, _LOCAL_HOSTNAME)
+        db = _get_device_buckets(state, config)
+        remote = 0
+        for day in sorted(db)[-7:]:
+            remote += sum(v for k, v in db[day].items() if k != local_label)
+        limit_d7 = round((local_d7 + remote) / (pct / 100))
+        old = config.get("limit_d7") or 0
+        if old and abs(limit_d7 - old) / old < 0.01:
+            return config
+        config.update(limit_d7=limit_d7, limit_h24=round(limit_d7 / 7),
+                      limit_d30=round(limit_d7 * 30 / 7))
+        save_config(config)
+        return config
+
     def _tick(self, _):
         config = load_config()
         state  = load_state()
+        config = self._sync_shared_limits(config, state)
         warn   = config.get("warn_at", 50)
         stop   = config.get("stop_at", 60)
 

@@ -91,7 +91,14 @@ def main():
     # Keep limit_h5 as the user-calibrated value in config.json.
     # The 7d window is long enough that a few hours of JSONL staleness is negligible.
     computed = {}
-    if s7pct and s7pct > 2 and tokens_d7 > 0:
+    # multi_user = same account on several devices: the % covers all of them, but this
+    # hook only sees local tokens, so app.py computes the limits from combined usage.
+    try:
+        with open(os.path.join(BASE_DIR, "config.json")) as f:
+            _multi = json.load(f).get("multi_user", False)
+    except Exception:
+        _multi = False
+    if s7pct and s7pct > 2 and tokens_d7 > 0 and not _multi:
         limit_d7  = round(tokens_d7 / (s7pct / 100))
         limit_h24 = round(limit_d7 / 7)
         limit_d30 = round(limit_d7 * 30 / 7)   # 4 weeks + 2 days = 30/7 × 7d limit
