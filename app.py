@@ -899,6 +899,7 @@ async function doQuit(){
 }
 
 // ── graph constants ───────────────────────────────────────────────────────────
+const TOTAL_COLOR='#e6edf3';
 const GW=240,GH=150,GPL=4,GPR=4,GPT=10,GPB=4;
 const GplotW=GW-GPL-GPR, GplotH=GH-GPT-GPB;
 
@@ -1053,6 +1054,24 @@ function _drawMultiBurn(){
     lines += `<line x1="${hx.toFixed(1)}" y1="${GPT}" x2="${hx.toFixed(1)}" y2="${GPT+GplotH}" stroke="#fff" stroke-opacity="0.1" stroke-width="1"/>`;
   }
 
+  // Total line: the official 7-day % covers all devices on the account, so the
+  // headline number only lines up with the sum of the per-device lines.
+  if(devices.length > 1){
+    let cumAll = 0;
+    const tpts = pastKeys.map(day => {
+      cumAll += Object.values(device_buckets[day] || {}).reduce((a, v) => a + v, 0);
+      const sc = cumAll * scale;
+      return { x: _xOf(day, allDays), y: GPT + GplotH*(1 - Math.min(sc/maxY,1)), day };
+    });
+    if(tpts.length >= 2){
+      lines += `<path d="${_cubicPath(tpts)}" fill="none" stroke="${TOTAL_COLOR}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="filter:drop-shadow(0 0 4px rgba(230,237,243,.55))"/>`;
+    }
+    tpts.forEach(p => {
+      const isToday = p.day === pastKeys[pastKeys.length-1];
+      lines += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${isToday?4.5:3}" fill="${TOTAL_COLOR}" stroke="#161b22" stroke-width="1.5"/>`;
+    });
+  }
+
   devices.forEach((dev, di) => {
     const color = DEVICE_COLORS[di % DEVICE_COLORS.length];
     let cum     = 0;
@@ -1087,18 +1106,21 @@ function _drawMultiBurn(){
   const xl = document.getElementById('g-xl2');
   xl.style.gridTemplateColumns = `repeat(${allDays.length},1fr)`;
   xl.innerHTML = _xlabels(allDays, pastKeys, _g2hoverDay);
-  _renderLegend('g-legend2', devices);
+  _renderLegend('g-legend2', devices, true);
 }
 
 // ── legend ────────────────────────────────────────────────────────────────────
-function _renderLegend(id, devices){
+function _renderLegend(id, devices, withTotal){
   const el = document.getElementById(id);
   if(!el) return;
   if(devices.length <= 1){ el.innerHTML = ''; return; }
   el.innerHTML = devices.map((dev, i) =>
     `<span style="display:inline-flex;align-items:center;gap:4px;font-size:.58rem;color:#8b949e">` +
     `<span style="width:7px;height:7px;border-radius:50%;background:${DEVICE_COLORS[i%DEVICE_COLORS.length]};flex-shrink:0"></span>${dev}</span>`
-  ).join('');
+  ).join('') + (withTotal
+    ? `<span style="display:inline-flex;align-items:center;gap:4px;font-size:.58rem;color:#8b949e">` +
+      `<span style="width:7px;height:7px;border-radius:50%;background:${TOTAL_COLOR};flex-shrink:0"></span>Total</span>`
+    : '');
 }
 
 // ── hover ─────────────────────────────────────────────────────────────────────
@@ -1176,6 +1198,9 @@ function _attachMultiHover(){
           const pct = limit_d7 ? cum*hoverScale/limit_d7*100 : 0;
           return `<span style="color:${DEVICE_COLORS[di%DEVICE_COLORS.length]}">${dev}: ${_fmtM(cum*hoverScale)} (${pct.toFixed(1)}%)</span>`;
         }).join(' · ');
+        let cumAll = 0;
+        for(const dk of pastKeys){ cumAll += Object.values(device_buckets[dk]||{}).reduce((a,v)=>a+v,0); if(dk===bestDay) break; }
+        valEl.innerHTML += ` · <span style="color:${TOTAL_COLOR}">Total: ${_fmtM(cumAll*hoverScale)} (${(limit_d7 ? cumAll*hoverScale/limit_d7*100 : 0).toFixed(1)}%)</span>`;
       } else {
         let cum = 0;
         for(const dk of pastKeys){ cum += Object.values(device_buckets[dk]||{}).reduce((s,v)=>s+v,0); if(dk===bestDay) break; }
@@ -1365,12 +1390,18 @@ class TrackerApp(rumps.App):
         local_d7 = (state.get("windows") or {}).get("d7", 0)
         if not pct or pct <= 2 or not local_d7:
             return config
-        local_label = config.get("devices", {}).get(_LOCAL_HOSTNAME, _LOCAL_HOSTNAME)
         db = _get_device_buckets(state, config)
-        remote = 0
-        for day in sorted(db)[-7:]:
-            remote += sum(v for k, v in db[day].items() if k != local_label)
-        limit_d7 = round((local_d7 + remote) / (pct / 100))
+        resets_at = state.get("seven_day_resets_at")
+        if resets_at:
+            # Count only days inside the current billing window, from every device.
+            start = datetime.fromtimestamp(resets_at - 7 * 86400).strftime("%Y-%m-%d")
+            days = [d for d in db if d >= start]
+        else:
+            days = sorted(db)[-7:]
+        combined = sum(sum(db[d].values()) for d in days)
+        if not combined:
+            return config
+        limit_d7 = round(combined / (pct / 100))
         old = config.get("limit_d7") or 0
         if old and abs(limit_d7 - old) / old < 0.01:
             return config
@@ -1498,4 +1529,7 @@ class TrackerApp(rumps.App):
 if __name__ == "__main__":
     if not os.path.exists(CONFIG_FILE):
         save_config(DEFAULT_CONFIG)
+    # Menu bar only: no Python icon in the Dock.
+    from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+    NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
     TrackerApp().run()
