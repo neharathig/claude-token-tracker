@@ -60,6 +60,26 @@ def main():
             except: pass
         return
 
+    # Several Claude Code sessions share this one file. An idle session keeps reporting
+    # the rate-limit numbers from its last API response, so it can overwrite a newer,
+    # higher reading with an old, lower one. Within one 5h window the % only ever rises,
+    # so reject any lower reading for the same resets_at (and log who sent it).
+    try:
+        with open(RATE_FILE) as f:
+            prev = json.load(f)
+        if (prev.get("resets_at") == resets_at and prev.get("official_pct") is not None
+                and float(official_pct) < float(prev["official_pct"])):
+            try:
+                with open(os.path.join(BASE_DIR, "hook_debug.log"), "a") as lf:
+                    lf.write(f"{datetime.now().strftime('%H:%M:%S')} statusline: ignored stale "
+                             f"official_pct={official_pct} < {prev['official_pct']} "
+                             f"session={str(data.get('session_id'))[:12]}\n")
+            except Exception:
+                pass
+            return
+    except Exception:
+        pass
+
     rate = {
         "official_pct":        float(official_pct),
         "resets_at":           resets_at,
