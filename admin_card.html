@@ -79,7 +79,7 @@
       const total=w=>data.devices.reduce((n,d)=>n+(d[w].on?d[w].limit:0),0);
       out.push(el('div',{className:'adm-dev field-desc',textContent:'Limits are shares of the whole account. They add up to '+total('h5')+'% (5 hour) and '+total('d7')+'% (weekly).'}));
       out.push(row(
-        button('Save limits',async()=>{try{await call('save',{margin:data.margin,devices:data.devices});say('Saved. Devices pick this up on their next prompt.');}catch(e){say(e.message,true);}},true),
+        button('Save limits',async()=>{try{await call('save',{margin:data.margin,devices:data.devices,version:data.version});await load();say('Saved. Devices pick this up on their next prompt.');}catch(e){say(e.message,true);}},true),
         button('Refresh',()=>{say('');load();}),
         button('Lock',async()=>{try{await call('logout',{});}finally{sessionStorage.removeItem('adm');say('');load();}})));
       body.replaceChildren(...out);

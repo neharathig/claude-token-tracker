@@ -117,7 +117,8 @@ def _view(data):
                         "used": {w.key: round(usage.get(host, {}).get(w.key, 0), 1) for w in WINDOWS},
                         "reporting": host in data["reports"]})
     return {"margin": policy.get("margin", DEFAULT_MARGIN), "devices": devices,
-            "readings": core.current_readings(data["reports"], now)}
+            "readings": core.current_readings(data["reports"], now),
+            "version": policy.get("updated_at")}
 
 
 def _from_form(entry):
@@ -162,6 +163,8 @@ def _login(data, policy, is_admin, body, session):
 
 
 def _save(data, policy, is_admin, body, session):
+    if body.get("version") != policy.get("updated_at"):
+        return 409, {"error": "These limits were changed somewhere else. Press Refresh, then try again."}
     devices = dict(_from_form(entry) for entry in body["devices"])
     if has_duplicates(d.name for d in devices.values()):
         return 409, {"error": NAME_TAKEN}

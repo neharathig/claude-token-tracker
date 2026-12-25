@@ -1,6 +1,9 @@
 """Shell installers and dashboard JavaScript: syntax checks only (nothing is run)."""
 import os, re, shutil, subprocess, tempfile, unittest
 
+from tests import support
+if support.app is None:
+    raise unittest.SkipTest("menu bar app needs macOS")
 from tests.support import ROOT, app
 import dashboard_server
 

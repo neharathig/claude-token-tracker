@@ -7,9 +7,14 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-import admin_core, admin_web, app, dashboard_server, hook, install_limits, limit_hook, ring_icon, statusline_hook
+import admin_core, admin_web, hook, install_limits, limit_hook, statusline_hook
 import remote_devices as remote
 import tracker_data as data
+
+try:  # the menu bar app is macOS only
+    import app, dashboard_server, ring_icon
+except ImportError:
+    app = dashboard_server = ring_icon = None
 
 
 _real_urlopen = urllib.request.urlopen
@@ -61,14 +66,15 @@ class TempCase(unittest.TestCase):
             statusline_hook: dict(BASE_DIR=self.dir, RATE_FILE=self.rate, STATE_FILE=self.state),
             data: dict(BASE_DIR=self.dir, CONFIG_FILE=self.config, RATE_FILE=self.rate,
                        _LOCAL_STATE_FILE=self.state),
-            ring_icon: dict(ICON_SLOT=[p("a.png"), p("b.png")]),
             admin_core: dict(BASE_DIR=self.dir, CONFIG_FILE=self.config, RATE_FILE=self.rate,
-                             CACHE_FILE=p("limits_cache.json")),
+                             CACHE_FILE=p("limits_cache.json"), USAGE_CACHE=p("usage_cache.json")),
             install_limits: dict(BASE=self.dir, CONFIG=self.config, SETTINGS=p("settings.json")),
         }
         network = mock.patch("urllib.request.urlopen", offline)
         network.start()
         self.addCleanup(network.stop)
+        if ring_icon:
+            patches[ring_icon] = dict(ICON_SLOT=[p("a.png"), p("b.png")])
         for module, values in patches.items():
             patcher = mock.patch.multiple(module, **values)
             patcher.start()

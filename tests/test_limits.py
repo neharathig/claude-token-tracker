@@ -85,12 +85,14 @@ class Admin(Base):
                                              {"id": "boss", "password": "wrong"}, "")[0], 401)
         view = admin_web.route("GET", "/admin/info", {}, token)[1]
         self.assertEqual(view["devices"][0]["used"], {"h5": 40.0, "d7": 50.0})
-        save = {"devices": view["devices"], "margin": 5}
+        save = {"devices": view["devices"], "margin": 5, "version": view["version"]}
         self.assertEqual(admin_web.route("POST", "/admin/save", save, "bad")[0], 401)
         view["devices"][0]["name"] = "Shanku"
         self.assertEqual(admin_web.route("POST", "/admin/save", save, token)[0], 200)
         [gist] = self.github.gists.values()
         self.assertIn("Shanku", gist[core.POLICY_FILE]["content"])
+        self.assertEqual(admin_web.route("POST", "/admin/save", save, token)[0], 409)  # stale
+        save["version"] = admin_web.route("GET", "/admin/info", {}, token)[1]["version"]
         view["devices"][0]["admin"] = False  # last admin can't be removed
         self.assertEqual(admin_web.route("POST", "/admin/save", save, token)[0], 400)
         admin_web.route("POST", "/admin/logout", {}, token)
@@ -100,8 +102,10 @@ class Admin(Base):
         token = self.create()
         device = admin_web.route("GET", "/admin/info", {}, token)[1]["devices"][0]
         twin = {**device, "host": "other", "name": f" {device['name'].upper()} "}
+        version = admin_web.route("GET", "/admin/info", {}, token)[1]["version"]
         code, out = admin_web.route("POST", "/admin/save",
-                                    {"devices": [device, twin], "margin": 5}, token)
+                                    {"devices": [device, twin], "margin": 5,
+                                     "version": version}, token)
         self.assertEqual((code, out["error"]), (409, admin_web.NAME_TAKEN))
 
     def test_renamed_computer_is_not_listed_twice(self):
@@ -153,6 +157,24 @@ class Hook(Base):
         self.assertEqual(self.run_main(limit_hook, {})[0], 0)
 
 
+class Speed(Base):
+    def test_unchanged_logs_are_not_parsed_again(self):
+        first = core.recent_rows(0)
+        with mock.patch.object(core.hook, "parse_file") as parse:
+            self.assertEqual(core.recent_rows(0), first)
+        parse.assert_not_called()
+        self.log_usage((5, 300), (1, 20))  # the file grew
+        self.assertEqual(sum(tok for _, tok in core.recent_rows(0)), 320)
+
+    def test_unchanged_report_is_not_uploaded_again(self):
+        core.save_policy("", {"devices": {}})
+        core.publish(core.fetch())
+        data = core.fetch()
+        with mock.patch.object(core, "client") as client:
+            core.publish(data)
+        client.assert_not_called()
+
+
 class Installer(TempCase):
     def test_adds_once_keeps_existing_and_removes(self):
         settings = install_limits.SETTINGS
@@ -166,6 +188,9 @@ class Installer(TempCase):
         commands = [h["command"] for e in data["hooks"]["Stop"] for h in e["hooks"]]
         self.assertEqual(sum("limit_hook.py" in c for c in commands), 1)
         self.assertEqual(len(commands), 2)
+        background = [h.get("async") for e in data["hooks"]["Stop"] for h in e["hooks"]
+                      if "limit_hook.py" in h["command"]]
+        self.assertEqual(background, [True])
         self.assertEqual(data["statusLine"], {"command": "mine"})
         with mock.patch("sys.argv", ["x", "--remove"]), mock.patch("builtins.print"):
             install_limits.main()

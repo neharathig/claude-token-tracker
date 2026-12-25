@@ -88,8 +88,9 @@ def fetch():
 def refresh_if_old():
     """Trigger a background refresh if >5 minutes have elapsed since last fetch."""
     with lock:
-        last = cache["last_fetch"]
-    if time.time() - last > REMOTE_REFRESH:
+        if time.time() - cache["last_fetch"] <= REMOTE_REFRESH:
+            return
+        cache["last_fetch"] = time.time()  # claimed: later callers don't start another
         threading.Thread(target=fetch, daemon=True).start()
 
 def device_buckets_for(local_state, config):

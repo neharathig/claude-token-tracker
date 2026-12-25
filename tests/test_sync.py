@@ -70,6 +70,13 @@ class Sync(TempCase):
         self.assertEqual(remote.cache["device_buckets"], {"2026-01-01": {"Shanku": 7}})
         self.assertEqual(remote.cache["device_names"], {"other-pc": "Shanku"})
 
+    def test_only_one_background_fetch_at_a_time(self):
+        remote.cache["last_fetch"] = 0.0
+        with mock.patch.object(remote.threading, "Thread") as thread:
+            remote.refresh_if_old()
+            remote.refresh_if_old()
+        self.assertEqual(thread.call_count, 1)
+
     def test_app_survives_github_being_down(self):
         self.write(self.config, {"github_pat": "t"})
         with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):

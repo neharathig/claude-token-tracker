@@ -29,5 +29,6 @@ __pycache__/
 
 # Per-device limits cache (holds the admin password hash)
 limits_cache.json
+usage_cache.json
 device_id
 config.json.lock

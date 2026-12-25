@@ -5,6 +5,9 @@ from http.server import HTTPServer
 from types import SimpleNamespace
 from unittest import mock
 
+from tests import support
+if support.app is None:
+    raise unittest.SkipTest("menu bar app needs macOS")
 from tests.support import TempCase, app
 import tracker_data as data
 import remote_devices as remote

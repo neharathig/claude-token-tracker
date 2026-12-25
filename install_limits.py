@@ -55,6 +55,10 @@ def main():
             if not has(settings, event, "/" + script):
                 hooks.setdefault(event, []).append(
                     {"hooks": [{"type": "command", "command": command(script), "timeout": 30}]})
+        for entry in hooks.get("Stop", []):  # reporting after a reply runs in the background
+            for h in entry.get("hooks", []):
+                if "limit_hook.py" in h.get("command", ""):
+                    h["async"] = True
         settings.setdefault("statusLine", {"type": "command", "command": command("statusline_hook.py")})
 
     os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)

@@ -5,7 +5,7 @@ import os
 import subprocess
 import threading
 from datetime import datetime, timezone
-from http.server import HTTPServer
+from http.server import ThreadingHTTPServer
 
 import rumps
 
@@ -100,7 +100,7 @@ class TrackerApp(rumps.App):
         self._tick(None)
 
     def _start_server(self):
-        srv = HTTPServer(("localhost", data.PORT), Handler)
+        srv = ThreadingHTTPServer(("localhost", data.PORT), Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     def _sync_shared_limits(self, config, state):

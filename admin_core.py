@@ -17,6 +17,7 @@ BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 RATE_FILE   = os.path.join(BASE_DIR, "rate_state.json")
 CACHE_FILE  = os.path.join(BASE_DIR, "limits_cache.json")
+USAGE_CACHE = os.path.join(BASE_DIR, "usage_cache.json")  # parsed logs
 
 IS_MAC      = platform.system() == "Darwin"
 POLICY_FILE = "claude_tracker_policy.json"
@@ -151,20 +152,43 @@ def local_tokens(readings):
     totals = {w: 0 for w in starts}
     if not starts:
         return totals
-    earliest = min(starts.values())
+    for ts, tok in recent_rows(min(starts.values())):
+        for w, start in starts.items():
+            if ts >= start:
+                totals[w] += tok
+    return totals
+
+
+def recent_rows(since):
+    """
+    (unix_time, tokens) from every log touched after `since`. Only files that changed
+    are parsed again: this runs before each prompt, and the logs can be huge.
+    """
+    old, new, rows = read_json(USAGE_CACHE), {}, []
     for root, _, names in os.walk(hook.PROJECTS_DIR):
         for name in names:
             path = os.path.join(root, name)
             try:
-                if not name.endswith(".jsonl") or os.path.getmtime(path) < earliest:
+                if not name.endswith(".jsonl"):
+                    continue
+                stat = os.stat(path)
+                if stat.st_mtime < since:
                     continue
             except OSError:
                 continue
-            for ts, tok in hook.parse_file(path):
-                for w, start in starts.items():
-                    if ts.timestamp() >= start:
-                        totals[w] += tok
-    return totals
+            seen = [stat.st_mtime, stat.st_size]
+            entry = old.get(path)
+            if not entry or entry["seen"] != seen:
+                entry = {"seen": seen,
+                         "rows": [[ts.timestamp(), tok] for ts, tok in hook.parse_file(path)]}
+            new[path] = entry
+            rows.extend(entry["rows"])
+    if new != old:
+        try:
+            write_json(USAGE_CACHE, new)
+        except OSError as e:
+            hook.log(f"limits: usage cache not saved: {e}")
+    return rows
 
 
 def make_report(reports, now):
@@ -177,8 +201,11 @@ def make_report(reports, now):
 def publish(data):
     """Refresh this device's report and upload it. Mutates data['reports']."""
     reports = data.setdefault("reports", {})
-    reports[HOST] = make_report(reports, time.time())
+    sent = reports.get(HOST)  # the copy GitHub already has
+    report = reports[HOST] = make_report(reports, time.time())
     if not (data.get("online") and data.get("gist_id")):
+        return
+    if sent and all(sent.get(k) == report[k] for k in ("tokens", "readings", "hostname")):
         return
     name = USAGE_PRE + re.sub(r"[^A-Za-z0-9._-]", "_", HOST) + ".json"
     try:
