@@ -3,6 +3,8 @@ import json, unittest
 from unittest import mock
 
 from tests.support import FakeGitHub, TempCase, app, hook
+import tracker_data as data
+import remote_devices as remote
 
 STATE = {"daily_buckets": {"2026-01-01": 7, "2026-01-02": 0}}
 
@@ -16,8 +18,8 @@ class Sync(TempCase):
         self.addCleanup(patcher.stop)
 
     def push(self):
-        hook.push_gist(STATE, app.load_config())
-        app._file_cache.update(config_mtime=None, config=None)
+        hook.push_gist(STATE, data.load_config())
+        data._file_cache.update(config_mtime=None, config=None)
 
     def test_first_push_creates_device_and_registry_gists(self):
         self.write(self.config, {"github_pat": "t", "multi_user": True})
@@ -36,7 +38,7 @@ class Sync(TempCase):
         self.push()
         self.write(self.config, {"github_pat": "t", "multi_user": True})
         with mock.patch.object(hook, "HOSTNAME", "other-pc"):
-            app._file_cache.update(config_mtime=None, config=None)
+            data._file_cache.update(config_mtime=None, config=None)
             self.push()
         self.assertEqual(len(self.github.gists), 3)
 
@@ -63,16 +65,16 @@ class Sync(TempCase):
                                  "devices": {"other-pc": "Shanku"}})
         with mock.patch.object(hook, "HOSTNAME", "other-pc"):
             self.push()
-        app._file_cache.update(config_mtime=None, config=None)
-        app._fetch_remote_gists()
-        self.assertEqual(app._remote_cache["device_buckets"], {"2026-01-01": {"Shanku": 7}})
-        self.assertEqual(app._remote_cache["device_names"], {"other-pc": "Shanku"})
+        data._file_cache.update(config_mtime=None, config=None)
+        remote.fetch()
+        self.assertEqual(remote.cache["device_buckets"], {"2026-01-01": {"Shanku": 7}})
+        self.assertEqual(remote.cache["device_names"], {"other-pc": "Shanku"})
 
     def test_app_survives_github_being_down(self):
         self.write(self.config, {"github_pat": "t"})
         with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
-            app._fetch_remote_gists()
-        self.assertEqual(app._remote_cache["device_buckets"], {})
+            remote.fetch()
+        self.assertEqual(remote.cache["device_buckets"], {})
 
 
 if __name__ == "__main__":

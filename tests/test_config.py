@@ -1,7 +1,7 @@
 """config_store: several writers must not undo each other."""
 import os, subprocess, sys, unittest
 
-from tests.support import ROOT, TempCase, app, hook
+from tests.support import ROOT, TempCase, data, hook
 import config_store
 
 WRITER = """
@@ -20,10 +20,10 @@ class Writers(TempCase):
         self.assertEqual(len(self.read(self.config)), 160)
 
     def test_each_writer_keeps_the_others_settings(self):
-        app.save_config({"warn_at": 40})
+        data.save_config({"warn_at": 40})
         hook._save_config_updates({"gists": {"mac": "1"}})
         hook._save_config_updates({"gists": {"win": "2"}})
-        app.save_config({"stop_at": 70})
+        data.save_config({"stop_at": 70})
         self.assertEqual(self.read(self.config),
                          {"warn_at": 40, "stop_at": 70, "gists": {"mac": "1", "win": "2"}})
 

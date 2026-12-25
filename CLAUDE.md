@@ -44,7 +44,15 @@ Claude Code prompt
 app.py  ──► merges both files ──► menu bar + dashboard (http://localhost:8765)
 ```
 
-**`app.py`** — The only long-running process. Uses `rumps` for the macOS menu bar. Spawns an `HTTPServer` on port 8765 in a daemon thread. Polls every 3 seconds (`_tick`), merges `state.json` and `rate_state.json` on each tick, draws the ring icon, and fires macOS notifications on threshold crossings. The dashboard is one self-contained page, `dashboard.html`, read once at startup (restart after editing it).
+**`app.py`** — The only long-running process: the `rumps` menu bar. Every 3 seconds (`_tick`) it merges the state files, draws the ring and fires notifications. It starts the dashboard server on port 8765 in a daemon thread.
+
+| Module | Holds |
+|--------|-------|
+| `tracker_data.py` | paths, defaults, reading `config.json` and the state files |
+| `dashboard_server.py` | the web server; the page itself is `dashboard.html`, read once at startup |
+| `remote_devices.py` | other devices' usage, fetched from their gists |
+| `ring_icon.py` | the menu bar ring |
+| `gist_client.py` | the only code that talks to GitHub |
 
 **`hook.py`** — Runs on every Claude Stop event (registered via `~/.claude/settings.json`). Walks all JSONL files under `~/.claude/projects/`, counts `input_tokens + cache_creation_input_tokens + output_tokens` per assistant message, deduplicates within the same second, and buckets into 5h/24h/7d/30d rolling windows. Uses an mtime cache inside `state.json` to skip unchanged files. Writes atomically via `tempfile` + `os.replace`. Never reads or writes `rate_state.json`.
 

@@ -2,6 +2,7 @@
 import os, re, shutil, subprocess, tempfile, unittest
 
 from tests.support import ROOT, app
+import dashboard_server
 
 
 class Syntax(unittest.TestCase):
@@ -13,7 +14,7 @@ class Syntax(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_dashboard_javascript(self):
         with open(os.path.join(ROOT, "admin_card.html"), encoding="utf-8") as f:
-            pages = [app.SETTINGS_HTML, f.read()]
+            pages = [dashboard_server.SETTINGS_HTML, f.read()]
         for page in pages:
             for script in re.findall(r"<script>(.*?)</script>", page, re.S):
                 with tempfile.TemporaryDirectory() as folder:
@@ -53,7 +54,7 @@ EDIT_THEN_REFRESH = """
 class DashboardBehaviour(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_refresh_keeps_unsaved_settings(self):
-        script = re.findall(r"<script>(.*?)</script>", app.SETTINGS_HTML, re.S)[0]
+        script = re.findall(r"<script>(.*?)</script>", dashboard_server.SETTINGS_HTML, re.S)[0]
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "s.js")
             with open(path, "w", encoding="utf-8") as out:
@@ -63,7 +64,7 @@ class DashboardBehaviour(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_device_names_are_not_run_as_html(self):
-        script = re.findall(r"<script>(.*?)</script>", app.SETTINGS_HTML, re.S)[0]
+        script = re.findall(r"<script>(.*?)</script>", dashboard_server.SETTINGS_HTML, re.S)[0]
         check = """
 const bad = '<img src=x onerror="alert(1)">';
 _renderDeviceLabels({[bad]: bad}, {[bad]: 'id'}, {});

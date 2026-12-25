@@ -7,7 +7,9 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-import admin_core, admin_web, app, hook, install_limits, limit_hook, statusline_hook
+import admin_core, admin_web, app, dashboard_server, hook, install_limits, limit_hook, ring_icon, statusline_hook
+import remote_devices as remote
+import tracker_data as data
 
 
 _real_urlopen = urllib.request.urlopen
@@ -57,9 +59,9 @@ class TempCase(unittest.TestCase):
             hook: dict(BASE_DIR=self.dir, CONFIG_FILE=self.config, DEBUG_FILE=p("debug.log"),
                        STATE_FILE=self.state, PROJECTS_DIR=self.projects),
             statusline_hook: dict(BASE_DIR=self.dir, RATE_FILE=self.rate, STATE_FILE=self.state),
-            app: dict(BASE_DIR=self.dir, CONFIG_FILE=self.config, RATE_FILE=self.rate,
-                      STATE_FILE=self.state, _LOCAL_STATE_FILE=self.state,
-                      ICON_SLOT=[p("a.png"), p("b.png")]),
+            data: dict(BASE_DIR=self.dir, CONFIG_FILE=self.config, RATE_FILE=self.rate,
+                       _LOCAL_STATE_FILE=self.state),
+            ring_icon: dict(ICON_SLOT=[p("a.png"), p("b.png")]),
             admin_core: dict(BASE_DIR=self.dir, CONFIG_FILE=self.config, RATE_FILE=self.rate,
                              CACHE_FILE=p("limits_cache.json")),
             install_limits: dict(BASE=self.dir, CONFIG=self.config, SETTINGS=p("settings.json")),
@@ -71,9 +73,9 @@ class TempCase(unittest.TestCase):
             patcher = mock.patch.multiple(module, **values)
             patcher.start()
             self.addCleanup(patcher.stop)
-        app._file_cache.update(config_mtime=None, config=None, state_mtime=None,
+        data._file_cache.update(config_mtime=None, config=None, state_mtime=None,
                                rate_mtime=None, state=None)
-        app._remote_cache.update(last_fetch=time.time(), device_buckets={}, device_names={})
+        remote.cache.update(last_fetch=time.time(), device_buckets={}, device_names={})
         admin_web._sessions.clear()
 
     def write(self, path, data):
