@@ -131,7 +131,7 @@ def scan_all(file_cache):
 
 
 def _search_for_registry(client):
-    """Search the user's gists for the shared registry file. Returns gist_id or ''."""
+    """Returns the registry's gist_id, '' if there is none, None if the search failed."""
     try:
         gist_id = client.find(REGISTRY_FILENAME)
         if gist_id:
@@ -139,7 +139,7 @@ def _search_for_registry(client):
         return gist_id
     except Exception as e:
         log(f"registry search failed: {e}")
-        return ""
+        return None
 
 def _update_registry(registry_gist_id, device_gist_id, client):
     """Read registry, upsert this device's entry, write back."""
@@ -200,7 +200,7 @@ def push_gist(state, config):
     registry_gist_id = config.get("registry_gist_id", "")
     if not registry_gist_id:
         registry_gist_id = _search_for_registry(client)
-    if not registry_gist_id:
+    if registry_gist_id == "":  # None: unknown, so don't create a second one
         try:
             registry_gist_id = client.create(
                 "Claude Token Tracker — Device Registry",

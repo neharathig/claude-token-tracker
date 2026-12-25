@@ -40,6 +40,19 @@ class Sync(TempCase):
             self.push()
         self.assertEqual(len(self.github.gists), 3)
 
+    def test_failed_search_does_not_create_a_second_registry(self):
+        self.write(self.config, {"github_pat": "t", "multi_user": True})
+        real = self.github.__call__
+
+        def search_fails(request, *args, **kwargs):
+            if "per_page" in request.full_url:
+                raise OSError("timeout")
+            return real(request, *args, **kwargs)
+
+        with mock.patch("urllib.request.urlopen", search_fails):
+            self.push()
+        self.assertEqual(len(self.github.gists), 1)  # this device's gist only
+
     def test_nothing_is_sent_when_sync_is_off(self):
         self.write(self.config, {"github_pat": "t", "multi_user": False})
         self.push()
