@@ -667,6 +667,7 @@ input:checked + .tog-track:before{transform:translateX(18px);background:#fff}
       <button onclick="doQuit()" style="padding:7px 14px;background:transparent;color:#484f58;border:1px solid #21262d;border-radius:6px;font-size:.8rem;cursor:pointer">⏻ Quit App</button>
     </div>
   </div>
+  <!-- After settings -->
 </div>
 
 <script>

@@ -93,6 +93,8 @@ class Server(TempCase):
         for text in ("Daily Usage", "7-Day Burn", "Multi-Device Sync"):
             self.assertIn(text, page)
         self.assertEqual("Admin: Device Limits" in page, app.admin_web.core.IS_MAC)
+        if app.admin_web.core.IS_MAC:  # admin comes last, after sync settings
+            self.assertLess(page.index("Multi-Device Sync"), page.index("Admin: Device Limits"))
 
     def test_saving_settings_keeps_hidden_fields(self):
         self.write(self.config, {"gists": {"h": "id"}, "registry_gist_id": "r"})

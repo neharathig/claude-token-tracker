@@ -6,11 +6,11 @@
   .adm-btn{padding:6px 14px;background:transparent;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;font-size:.8rem;cursor:pointer}
   .adm-btn.go{background:#238636;border-color:#238636;color:#fff;font-weight:600}
   </style>
-  <div class="card" style="border-color:#1f6feb">
-    <div class="section-title">🔐 Admin: Device Limits</div>
-    <div id="adm-body" class="field-desc">Loading…</div>
+  <details class="card" id="adm-card">
+    <summary class="section-title" style="margin:0;cursor:pointer">🔐 Admin: Device Limits</summary>
+    <div id="adm-body" class="field-desc" style="margin-top:14px">Loading…</div>
     <div id="adm-msg" class="adm-row" role="status"></div>
-  </div>
+  </details>
   <script>
   (()=>{
     const body=document.getElementById('adm-body'), msg=document.getElementById('adm-msg');
@@ -81,6 +81,8 @@
         button('Lock',async()=>{try{await call('logout',{});}finally{sessionStorage.removeItem('adm');say('');load();}})));
       body.replaceChildren(...out);
     }
-    load();
+    // Nothing is fetched until someone opens the section.
+    const card=document.getElementById('adm-card');
+    card.addEventListener('toggle',()=>{if(card.open) load();});
   })();
   </script>
