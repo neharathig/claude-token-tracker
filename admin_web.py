@@ -89,7 +89,7 @@ def _known_devices(data):
     registry_id = cfg.get("registry_gist_id")
     if registry_id:
         try:
-            files = core.api(f"https://api.github.com/gists/{registry_id}")["files"]
+            files = core.client().files(registry_id)
             registry = json.loads(files["claude_tracker_registry.json"]["content"])
             for h in registry.get("devices", {}):
                 found.setdefault(h, "")

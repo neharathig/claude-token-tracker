@@ -6,16 +6,11 @@ Counts: input_tokens + cache_creation_input_tokens + output_tokens per message.
 Deduplicates within a 1-second window to avoid double-counting streaming writes.
 Excludes cache_read_input_tokens (cached context re-read, not new cost).
 """
-import json, sys, os, tempfile, socket, urllib.request, urllib.error, ssl
+import json, sys, os, tempfile, socket
 from datetime import datetime, timezone, timedelta
 
 import config_store
-
-try:
-    import certifi as _certifi
-    _SSL_CTX = ssl.create_default_context(cafile=_certifi.where())
-except Exception:
-    _SSL_CTX = ssl.create_default_context()
+from gist_client import GistClient
 
 BASE_DIR     = os.path.dirname(os.path.abspath(__file__))
 PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
@@ -26,7 +21,6 @@ HOSTNAME          = socket.gethostname()
 STATE_FILE        = os.path.join(BASE_DIR, f"state_{HOSTNAME}.json")
 REGISTRY_FILENAME = "claude_tracker_registry.json"
 MAX_LOG_BYTES     = 500_000
-GIST_TIMEOUT      = 10          # seconds per GitHub request
 DEFAULT_LIMIT_H5  = 3_454_000   # same as app.DEFAULT_CONFIG
 
 def log(msg):
@@ -136,53 +130,26 @@ def scan_all(file_cache):
     return all_rows, new_cache
 
 
-def _gist_headers(pat):
-    return {
-        "Authorization": f"token {pat}",
-        "Accept":        "application/vnd.github+json",
-        "Content-Type":  "application/json",
-        "User-Agent":    "claude-token-tracker/1.0",
-    }
-
-def _urlopen(req, timeout=GIST_TIMEOUT):
-    return urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX)
-
-def _search_for_registry(headers):
+def _search_for_registry(client):
     """Search the user's gists for the shared registry file. Returns gist_id or ''."""
-    req = urllib.request.Request(
-        "https://api.github.com/gists?per_page=100",
-        headers={k: v for k, v in headers.items() if k != "Content-Type"},
-    )
     try:
-        with _urlopen(req) as resp:
-            for g in json.loads(resp.read()):
-                if REGISTRY_FILENAME in g.get("files", {}):
-                    log(f"registry found: {g['id'][:8]}…")
-                    return g["id"]
+        gist_id = client.find(REGISTRY_FILENAME)
+        if gist_id:
+            log(f"registry found: {gist_id[:8]}…")
+        return gist_id
     except Exception as e:
         log(f"registry search failed: {e}")
-    return ""
+        return ""
 
-def _update_registry(registry_gist_id, device_gist_id, headers):
+def _update_registry(registry_gist_id, device_gist_id, client):
     """Read registry, upsert this device's entry, write back."""
-    url = f"https://api.github.com/gists/{registry_gist_id}"
-    get_headers = {k: v for k, v in headers.items() if k != "Content-Type"}
-    req = urllib.request.Request(url, headers=get_headers)
-    with _urlopen(req) as resp:
-        data     = json.loads(resp.read())
-        raw      = data["files"].get(REGISTRY_FILENAME, {}).get("content", "{}")
-        registry = json.loads(raw)
-
+    raw      = client.files(registry_gist_id).get(REGISTRY_FILENAME, {}).get("content", "{}")
+    registry = json.loads(raw)
     registry.setdefault("devices", {})[HOSTNAME] = {
         "gist_id":   device_gist_id,
         "last_seen": datetime.now(timezone.utc).isoformat(),
     }
-    payload = json.dumps({
-        "files": {REGISTRY_FILENAME: {"content": json.dumps(registry, indent=2)}}
-    }).encode()
-    req = urllib.request.Request(url, data=payload, headers=headers, method="PATCH")
-    with _urlopen(req):
-        pass
+    client.update(registry_gist_id, {REGISTRY_FILENAME: json.dumps(registry, indent=2)})
     log(f"registry updated: {len(registry['devices'])} device(s) registered")
 
 def _save_config_updates(updates):
@@ -209,7 +176,7 @@ def push_gist(state, config):
     if not pat or not config.get("multi_user", False):
         return
 
-    headers      = _gist_headers(pat)
+    client       = GistClient(pat)
     filename     = f"state_{HOSTNAME}.json"
     content      = json.dumps(state, indent=2)
     cfg_updates  = {}
@@ -218,22 +185,11 @@ def push_gist(state, config):
     device_gist_id = config.get("gists", {}).get(HOSTNAME, "")
     try:
         if device_gist_id:
-            url     = f"https://api.github.com/gists/{device_gist_id}"
-            payload = json.dumps({"files": {filename: {"content": content}}}).encode()
-            req     = urllib.request.Request(url, data=payload, headers=headers, method="PATCH")
-            with _urlopen(req):
-                pass
+            client.update(device_gist_id, {filename: content})
             log(f"device gist updated: {device_gist_id[:8]}…")
         else:
-            url     = "https://api.github.com/gists"
-            payload = json.dumps({
-                "description": f"Claude Token Tracker — {HOSTNAME}",
-                "public": False,
-                "files": {filename: {"content": content}},
-            }).encode()
-            req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-            with _urlopen(req) as resp:
-                device_gist_id = json.loads(resp.read())["id"]
+            device_gist_id = client.create(f"Claude Token Tracker — {HOSTNAME}",
+                                           {filename: content})
             cfg_updates.setdefault("gists", {})[HOSTNAME] = device_gist_id
             log(f"device gist created: {device_gist_id[:8]}…")
     except Exception as e:
@@ -243,19 +199,12 @@ def push_gist(state, config):
     # ── 2. Find or create Registry Gist ─────────────────────────────────────
     registry_gist_id = config.get("registry_gist_id", "")
     if not registry_gist_id:
-        registry_gist_id = _search_for_registry(headers)
+        registry_gist_id = _search_for_registry(client)
     if not registry_gist_id:
         try:
-            payload = json.dumps({
-                "description": "Claude Token Tracker — Device Registry",
-                "public": False,
-                "files": {REGISTRY_FILENAME: {"content": json.dumps({"devices": {}}, indent=2)}},
-            }).encode()
-            req = urllib.request.Request(
-                "https://api.github.com/gists", data=payload, headers=headers, method="POST"
-            )
-            with _urlopen(req) as resp:
-                registry_gist_id = json.loads(resp.read())["id"]
+            registry_gist_id = client.create(
+                "Claude Token Tracker — Device Registry",
+                {REGISTRY_FILENAME: json.dumps({"devices": {}}, indent=2)})
             log(f"registry gist created: {registry_gist_id[:8]}…")
         except Exception as e:
             log(f"registry gist creation failed: {e}")
@@ -266,7 +215,7 @@ def push_gist(state, config):
     # ── 3. Update registry with this device's entry ──────────────────────────
     if registry_gist_id:
         try:
-            _update_registry(registry_gist_id, device_gist_id, headers)
+            _update_registry(registry_gist_id, device_gist_id, client)
         except Exception as e:
             log(f"registry update failed: {e}")
 

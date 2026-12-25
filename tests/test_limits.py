@@ -2,7 +2,7 @@
 import time, unittest
 from unittest import mock
 
-from tests.support import (FakeGist, TempCase, admin_core as core, admin_web,
+from tests.support import (FakeGitHub, TempCase, admin_core as core, admin_web,
                            install_limits, limit_hook)
 
 
@@ -39,8 +39,8 @@ class DeviceId(TempCase):
 class Base(TempCase):
     def setUp(self):
         super().setUp()
-        self.gist = FakeGist()
-        patcher = mock.patch.object(core, "api", self.gist)
+        self.github = FakeGitHub()
+        patcher = mock.patch("urllib.request.urlopen", self.github)
         patcher.start()
         self.addCleanup(patcher.stop)
         now = time.time()
@@ -68,7 +68,7 @@ class Admin(Base):
         self.assertEqual(admin_web.route("POST", "/admin/setup",
                                          {"id": "a", "password": "short"}, "")[0], 400)
         self.create()
-        self.assertNotIn("test-pass-1", str(self.gist.files))
+        self.assertNotIn("test-pass-1", str(self.github.gists))
         self.assertEqual(admin_web.route("POST", "/admin/setup",
                                          {"id": "b", "password": "test-pass-2"}, "")[0], 409)
 
@@ -83,7 +83,8 @@ class Admin(Base):
         self.assertEqual(admin_web.route("POST", "/admin/save", save, "bad")[0], 401)
         view["devices"][0]["name"] = "Shanku"
         self.assertEqual(admin_web.route("POST", "/admin/save", save, token)[0], 200)
-        self.assertIn("Shanku", self.gist.files[core.POLICY_FILE]["content"])
+        [gist] = self.github.gists.values()
+        self.assertIn("Shanku", gist[core.POLICY_FILE]["content"])
         view["devices"][0]["admin"] = False  # last admin can't be removed
         self.assertEqual(admin_web.route("POST", "/admin/save", save, token)[0], 400)
         admin_web.route("POST", "/admin/logout", {}, token)
@@ -112,7 +113,7 @@ class Admin(Base):
 
 class Hook(Base):
     def prompt(self, limit, on=True, text="hi", event="UserPromptSubmit"):
-        core.save_policy("g1", {"margin": 5, "devices": {core.HOST: {
+        core.save_policy(core.read_json(core.CACHE_FILE).get("gist_id"), {"margin": 5, "devices": {core.HOST: {
             "h5": {"on": on, "limit": limit}, "d7": {"on": False, "limit": 30}}}})
         return self.run_main(limit_hook, {"hook_event_name": event, "prompt": text})
 
@@ -137,7 +138,7 @@ class Hook(Base):
 
     def test_still_blocks_when_github_is_down(self):
         self.prompt(10)
-        with mock.patch.object(core, "api", side_effect=OSError):
+        with mock.patch("urllib.request.urlopen", side_effect=OSError):
             code = self.run_main(limit_hook, {"hook_event_name": "UserPromptSubmit"})[0]
         self.assertEqual(code, 2)
 

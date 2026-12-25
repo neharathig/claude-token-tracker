@@ -6,10 +6,11 @@ Storage is one private gist, one file per writer:
   claude_tracker_policy.json          written by admin Macs
   claude_tracker_usage_<host>.json    written by that device
 """
-import hashlib, hmac, json, os, platform, re, socket, tempfile, time, urllib.request
+import hashlib, hmac, json, os, platform, re, socket, tempfile, time
 from datetime import datetime
 
-import hook  # reuses parse_file and the TLS context; hook.main() is not run
+import hook  # reuses parse_file and log; hook.main() is not run
+from gist_client import GistClient
 
 BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -24,7 +25,6 @@ RATE_KEYS   = {"h5": ("official_pct", "resets_at"),
                "d7": ("seven_day_pct", "seven_day_resets_at")}
 SAME_RESET  = 120  # seconds of tolerance when matching windows
 API_TIMEOUT    = 6        # seconds; short, because a prompt waits on it
-MAX_GIST_PAGES = 10       # 100 gists a page
 HASH_ROUNDS    = 600_000  # PBKDF2; changing this invalidates the saved password
 ID_FILE     = os.path.join(BASE_DIR, "device_id")
 
@@ -74,16 +74,8 @@ def token():
 
 # ─── Gist ───────────────────────────────────────────────────────────────────
 
-def api(url, body=None, method="GET", timeout=API_TIMEOUT):
-    req = urllib.request.Request(
-        url, method=method,
-        data=json.dumps(body).encode() if body is not None else None,
-        headers={"Authorization": f"token {token()}",
-                 "Accept": "application/vnd.github+json",
-                 "Content-Type": "application/json",
-                 "User-Agent": "claude-token-tracker/1.0"})
-    with hook._urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read())
+def client():
+    return GistClient(token(), timeout=API_TIMEOUT)
 
 
 def find_gist():
@@ -91,14 +83,7 @@ def find_gist():
     cached = read_json(CACHE_FILE).get("gist_id")
     if cached:
         return cached
-    for page in range(1, MAX_GIST_PAGES + 1):
-        gists = api(f"https://api.github.com/gists?per_page=100&page={page}")
-        for g in gists:
-            if POLICY_FILE in g.get("files", {}):
-                return g["id"]
-        if len(gists) < 100:
-            break
-    return ""
+    return client().find(POLICY_FILE)
 
 
 def fetch():
@@ -110,7 +95,7 @@ def fetch():
         gist_id = find_gist()
         if not gist_id:
             return {"gist_id": "", "policy": {}, "reports": {}, "online": True}
-        files = api(f"https://api.github.com/gists/{gist_id}")["files"]
+        files = client().files(gist_id)
         policy, reports = {}, {}
         for name, f in files.items():
             content = f.get("content", "")
@@ -132,13 +117,11 @@ def fetch():
 def save_policy(gist_id, policy):
     """Write the policy, creating the gist on first use. Returns the gist ID."""
     policy["updated_at"] = datetime.now().astimezone().isoformat()
-    files = {POLICY_FILE: {"content": json.dumps(policy, indent=2)}}
+    files = {POLICY_FILE: json.dumps(policy, indent=2)}
     if gist_id:
-        api(f"https://api.github.com/gists/{gist_id}", {"files": files}, "PATCH")
+        client().update(gist_id, files)
     else:
-        gist_id = api("https://api.github.com/gists", {
-            "description": "Claude Token Tracker — Device Limits",
-            "public": False, "files": files}, "POST")["id"]
+        gist_id = client().create("Claude Token Tracker — Device Limits", files)
     cache = read_json(CACHE_FILE)
     write_json(CACHE_FILE, {**cache, "gist_id": gist_id, "policy": policy})
     return gist_id
@@ -200,8 +183,7 @@ def publish(data):
         return
     name = USAGE_PRE + re.sub(r"[^A-Za-z0-9._-]", "_", HOST) + ".json"
     try:
-        api(f"https://api.github.com/gists/{data['gist_id']}",
-            {"files": {name: {"content": json.dumps(reports[HOST])}}}, "PATCH")
+        client().update(data["gist_id"], {name: json.dumps(reports[HOST])})
     except Exception as e:
         hook.log(f"limits: report upload failed: {e}")
 

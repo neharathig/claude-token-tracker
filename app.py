@@ -8,21 +8,14 @@ import threading
 import subprocess
 import socket
 import time
-import urllib.request
-import urllib.error
-import ssl
 
-try:
-    import certifi as _certifi
-    _SSL_CTX = ssl.create_default_context(cafile=_certifi.where())
-except Exception:
-    _SSL_CTX = ssl.create_default_context()
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timezone
 
 import admin_web
 import config_store
 import hook
+from gist_client import GistClient
 
 import io as _io
 
@@ -44,7 +37,6 @@ BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 PORT        = 8765
 
-GIST_TIMEOUT    = 10        # seconds per GitHub request
 REMOTE_REFRESH  = 5 * 60    # seconds between fetches of other devices' usage
 WEEK_SECONDS    = 7 * 86400
 MIN_LIMIT_DRIFT = 0.01      # ignore recalculated limits that moved less than 1%
@@ -159,44 +151,21 @@ _remote_cache = {
 }
 _remote_lock = threading.Lock()
 
-def _gist_get_headers(pat):
-    return {
-        "Authorization": f"token {pat}",
-        "Accept":        "application/vnd.github+json",
-        "User-Agent":    "claude-token-tracker/1.0",
-    }
-
-def _gist_urlopen(req, timeout=GIST_TIMEOUT):
-    return urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX)
-
-def _search_registry_gist(pat):
+def _search_registry_gist(client):
     """Search the user's gists for the shared registry file. Returns gist_id or ''."""
-    req = urllib.request.Request(
-        "https://api.github.com/gists?per_page=100",
-        headers=_gist_get_headers(pat),
-    )
     try:
-        with _gist_urlopen(req) as resp:
-            for g in json.loads(resp.read()):
-                if REGISTRY_FILENAME in g.get("files", {}):
-                    return g["id"]
+        return client.find(REGISTRY_FILENAME)
     except Exception as e:
         _log(f"registry search failed: {e}")
-    return ""
+        return ""
 
-def _read_registry(registry_gist_id, pat):
+def _read_registry(registry_gist_id, client):
     """Read the registry Gist. Returns {hostname: gist_id} map."""
-    url = f"https://api.github.com/gists/{registry_gist_id}"
-    req = urllib.request.Request(url, headers=_gist_get_headers(pat))
     try:
-        with _gist_urlopen(req) as resp:
-            data     = json.loads(resp.read())
-            raw      = data["files"].get(REGISTRY_FILENAME, {}).get("content", "{}")
-            registry = json.loads(raw)
-            return {
-                hostname: entry.get("gist_id", "")
-                for hostname, entry in registry.get("devices", {}).items()
-            }
+        files    = client.files(registry_gist_id)
+        registry = json.loads(files.get(REGISTRY_FILENAME, {}).get("content", "{}"))
+        return {hostname: entry.get("gist_id", "")
+                for hostname, entry in registry.get("devices", {}).items()}
     except Exception as e:
         _log(f"registry read failed: {e}")
         return {}
@@ -212,10 +181,12 @@ def _fetch_remote_gists():
             _remote_cache["last_fetch"] = time.time()
         return
 
+    client = GistClient(pat)
+
     # Find registry Gist (use cached ID, else search)
     registry_gist_id = config.get("registry_gist_id", "")
     if not registry_gist_id:
-        registry_gist_id = _search_registry_gist(pat)
+        registry_gist_id = _search_registry_gist(client)
 
     if not registry_gist_id:
         with _remote_lock:
@@ -223,7 +194,7 @@ def _fetch_remote_gists():
         return
 
     # Read device→gist_id map from registry
-    device_gist_map = _read_registry(registry_gist_id, pat)
+    device_gist_map = _read_registry(registry_gist_id, client)
 
     merged = {}
     names  = {}
@@ -233,19 +204,14 @@ def _fetch_remote_gists():
             continue
         label    = labels.get(hostname, hostname)
         filename = f"state_{hostname}.json"
-        url      = f"https://api.github.com/gists/{gist_id}"
-        req      = urllib.request.Request(url, headers=_gist_get_headers(pat))
         try:
-            with _gist_urlopen(req) as resp:
-                data    = json.loads(resp.read())
-                content = data.get("files", {}).get(filename, {}).get("content", "")
-                if content:
-                    remote_state = json.loads(content)
-                    daily        = remote_state.get("daily_buckets", {})
-                    for day, tok in daily.items():
-                        if isinstance(tok, (int, float)) and tok > 0:
-                            merged.setdefault(day, {})[label] = int(tok)
-                    names[hostname] = label
+            content = client.files(gist_id).get(filename, {}).get("content", "")
+            if content:
+                daily = json.loads(content).get("daily_buckets", {})
+                for day, tok in daily.items():
+                    if isinstance(tok, (int, float)) and tok > 0:
+                        merged.setdefault(day, {})[label] = int(tok)
+                names[hostname] = label
         except Exception as e:
             _log(f"could not fetch usage for {label}: {e}")
 

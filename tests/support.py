@@ -99,17 +99,3 @@ class TempCase(unittest.TestCase):
                 redirect_stdout(out), redirect_stderr(err):
             result = module.main()
         return result, out.getvalue(), err.getvalue()
-
-
-class FakeGist:
-    """In-memory stand-in for admin_core.api."""
-    def __init__(self):
-        self.files = {}
-
-    def __call__(self, url, body=None, method="GET", timeout=6):
-        if method in ("POST", "PATCH"):
-            self.files.update(body["files"])
-            return {"id": "g1"}
-        if "per_page" in url:
-            return [{"id": "g1", "files": self.files}] if self.files else []
-        return {"files": self.files}
