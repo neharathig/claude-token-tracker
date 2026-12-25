@@ -9,6 +9,8 @@ Excludes cache_read_input_tokens (cached context re-read, not new cost).
 import json, sys, os, tempfile, socket, urllib.request, urllib.error, ssl
 from datetime import datetime, timezone, timedelta
 
+import config_store
+
 try:
     import certifi as _certifi
     _SSL_CTX = ssl.create_default_context(cafile=_certifi.where())
@@ -181,25 +183,16 @@ def _update_registry(registry_gist_id, device_gist_id, headers):
     log(f"registry updated: {len(registry['devices'])} device(s) registered")
 
 def _save_config_updates(updates):
-    """Merge updates into config.json atomically."""
+    """Merge updates into config.json."""
+    def merge(cfg):
+        for k, v in updates.items():
+            if isinstance(v, dict):
+                cfg.setdefault(k, {}).update(v)
+            else:
+                cfg[k] = v
     try:
-        with open(CONFIG_FILE) as f:
-            cfg = json.load(f)
-    except Exception:
-        cfg = {}
-    for k, v in updates.items():
-        if isinstance(v, dict):
-            cfg.setdefault(k, {}).update(v)
-        else:
-            cfg[k] = v
-    fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(cfg, f, indent=2)
-        os.replace(tmp, CONFIG_FILE)
+        config_store.update(CONFIG_FILE, merge)
     except Exception as e:
-        try: os.unlink(tmp)
-        except: pass
         log(f"ERROR saving config: {e}")
 
 def push_gist(state, config):

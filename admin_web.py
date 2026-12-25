@@ -1,0 +1,183 @@
+"""Admin card for the dashboard: its HTML and the /admin/* routes."""
+import json, os, secrets, time
+
+import admin_core as core
+
+SESSION_SECONDS = 30 * 60
+_sessions = {}  # token -> expiry
+_HTML = os.path.join(core.BASE_DIR, "admin_card.html")
+_MARKER = "<!-- Admin -->"
+
+
+NAME_TAKEN = "This name is already taken. Try another name."
+
+
+def has_duplicates(names):
+    """Ignores case and surrounding spaces."""
+    keys = [n.strip().casefold() for n in names]
+    return len(keys) != len(set(keys))
+
+
+def inject(page):
+    """Add the admin button and its hidden panel under the title. On any problem, serve the page unchanged."""
+    try:
+        if not core.IS_MAC:
+            return page
+        with open(_HTML, encoding="utf-8") as f:
+            return page.replace(_MARKER, f.read() + "\n  " + _MARKER, 1)
+    except Exception:
+        return page
+
+
+def handle(req):
+    """Serve /admin/* requests. Returns False for every other path."""
+    if not req.path.startswith("/admin/"):
+        return False
+    port = req.server.server_address[1]
+    hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
+    origin = req.headers.get("Origin")
+    # Refuse other websites (Origin) and DNS rebinding (Host).
+    if (not core.IS_MAC or req.headers.get("Host") not in hosts
+            or (origin and origin not in {f"http://{h}" for h in hosts})):
+        return _send(req, 403, {"error": "Not allowed"})
+    try:
+        body = {}
+        if req.command == "POST":
+            if req.headers.get("Content-Type") != "application/json":
+                return _send(req, 415, {"error": "JSON only"})
+            body = json.loads(req.rfile.read(int(req.headers.get("Content-Length", 0))))
+        code, payload = route(req.command, req.path, body,
+                              req.headers.get("X-Admin-Token", ""))
+    except Exception as e:
+        core.hook.log(f"admin: {req.path} failed: {e}")
+        code, payload = 500, {"error": "Could not reach GitHub or save. Try again."}
+    return _send(req, code, payload)
+
+
+def _send(req, code, payload):
+    req.send_response(code)
+    req.send_header("Content-Type", "application/json")
+    req.send_header("Cache-Control", "no-store")
+    req.end_headers()
+    req.wfile.write(json.dumps(payload).encode())
+    return True
+
+
+def _new_session():
+    token = secrets.token_urlsafe(32)
+    _sessions[token] = time.time() + SESSION_SECONDS
+    return token
+
+
+def _default_rules(host, os_name):
+    labels = core.read_json(core.CONFIG_FILE).get("devices", {})
+    return {"name": labels.get(host, host), "os": os_name, "admin": False,
+            "h5": {"on": False, "limit": 30}, "d7": {"on": False, "limit": 30}}
+
+
+def _known_devices(data):
+    """Every device seen in the policy, usage reports, or multi-device sync."""
+    found = {h: r.get("os", "") for h, r in data.get("reports", {}).items()}
+    found[core.HOST] = "Darwin"
+    cfg = core.read_json(core.CONFIG_FILE)
+    for h in list(cfg.get("devices", {})) + list(cfg.get("gists", {})):
+        found.setdefault(h, "")
+    registry_id = cfg.get("registry_gist_id")
+    if registry_id:
+        try:
+            files = core.api(f"https://api.github.com/gists/{registry_id}")["files"]
+            registry = json.loads(files["claude_tracker_registry.json"]["content"])
+            for h in registry.get("devices", {}):
+                found.setdefault(h, "")
+        except Exception:
+            pass
+    # A renamed computer shows up in multi-device sync under its new name: same device.
+    for device, report in data.get("reports", {}).items():
+        if report.get("hostname") not in (None, device):
+            found.pop(report["hostname"], None)
+    return found
+
+
+def _view(data):
+    policy, now = data["policy"], time.time()
+    data["reports"][core.HOST] = core.make_report(data["reports"], now)
+    usage = core.device_usage(data["reports"], now)
+    devices = []
+    for host, os_name in sorted(_known_devices(data).items()):
+        rules = policy["devices"].get(host) or _default_rules(host, os_name)
+        # A device that has reported knows its own OS; .local hostnames are Macs.
+        os_name = os_name or rules.get("os") or ("Darwin" if host.endswith(".local") else "")
+        devices.append({**rules, "host": host, "os": os_name,
+                        "used": {w: round(usage.get(host, {}).get(w, 0), 1) for w in core.WINDOWS},
+                        "reporting": host in data["reports"]})
+    return {"margin": policy.get("margin", 5), "devices": devices,
+            "readings": core.current_readings(data["reports"], now)}
+
+
+def _clean(devices):
+    out = {}
+    for d in devices:
+        rules = {"name": str(d["name"]).strip()[:40] or d["host"], "os": str(d.get("os", "")),
+                 "admin": bool(d.get("admin")) and d.get("os") == "Darwin"}
+        for w in core.WINDOWS:
+            rules[w] = {"on": bool(d[w]["on"]),
+                        "limit": max(0.0, min(100.0, float(d[w]["limit"])))}
+        out[str(d["host"])] = rules
+    return out
+
+
+def route(method, path, body, session):
+    if not core.token():
+        return 409, {"error": "Turn on Multi-Device Sync and save a GitHub token first."}
+    data = core.fetch()
+    if not data.get("online"):
+        return 503, {"error": "GitHub is unreachable, so admin settings can't be loaded."}
+    policy = data.get("policy") or {}
+    mine = (policy.get("devices") or {}).get(core.HOST, {})
+
+    if method == "GET" and path == "/admin/info":
+        if _sessions.get(session, 0) > time.time() and mine.get("admin"):
+            return 200, {"mode": "admin", **_view(data)}
+        return 200, {"mode": "login" if policy.get("admin") else "setup"}
+
+    if method == "POST" and path == "/admin/setup":
+        if policy.get("admin"):
+            return 409, {"error": "An admin already exists. Sign in instead."}
+        admin_id, password = str(body.get("id", "")).strip(), str(body.get("password", ""))
+        if not admin_id or len(password) < 8:
+            return 400, {"error": "Enter an ID and a password of at least 8 characters."}
+        salt = secrets.token_hex(16)
+        rules = _default_rules(core.HOST, "Darwin")
+        rules["admin"] = True
+        core.save_policy(data.get("gist_id"), {
+            "admin": {"id": admin_id, "salt": salt, "hash": core.hash_password(password, salt)},
+            "margin": 5, "devices": {core.HOST: rules}})
+        return 200, {"token": _new_session()}
+
+    if method == "POST" and path == "/admin/login":
+        if not core.check_login(policy, str(body.get("id", "")), str(body.get("password", ""))):
+            time.sleep(1)
+            return 401, {"error": "Wrong ID or password."}
+        if not mine.get("admin"):
+            return 403, {"error": "This Mac is not an admin. Add it from an existing admin Mac."}
+        return 200, {"token": _new_session()}
+
+    if _sessions.get(session, 0) <= time.time() or not mine.get("admin"):
+        return 401, {"error": "Sign in again."}
+
+    if method == "POST" and path == "/admin/save":
+        devices = _clean(body["devices"])
+        if has_duplicates(d["name"] for d in devices.values()):
+            return 409, {"error": NAME_TAKEN}
+        if not any(d["admin"] for d in devices.values()):
+            return 400, {"error": "At least one Mac must stay admin."}
+        policy["devices"] = devices
+        policy["margin"] = max(1.0, min(30.0, float(body["margin"])))
+        core.save_policy(data["gist_id"], policy)
+        return 200, {"ok": True}
+
+    if method == "POST" and path == "/admin/logout":
+        _sessions.pop(session, None)
+        return 200, {"ok": True}
+
+    return 404, {"error": "Not found"}

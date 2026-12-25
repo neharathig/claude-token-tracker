@@ -20,6 +20,9 @@ except Exception:
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timezone
 
+import admin_web
+import config_store
+
 import io as _io
 
 try:
@@ -83,16 +86,13 @@ def load_config():
     except Exception:
         return DEFAULT_CONFIG.copy()
 
-def save_config(cfg):
-    fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
+def save_config(updates):
+    """Merge `updates` into config.json; keys not given are left as they are."""
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(cfg, f, indent=2)
-        os.replace(tmp, CONFIG_FILE)
+        config_store.update(CONFIG_FILE, lambda cfg: cfg.update(updates))
         _file_cache["config_mtime"] = None  # force reload on next tick
     except Exception:
-        try: os.unlink(tmp)
-        except: pass
+        pass
 
 RATE_FILE = os.path.join(BASE_DIR, "rate_state.json")
 
@@ -491,6 +491,7 @@ input:checked + .tog-track:before{transform:translateX(18px);background:#fff}
 <div class="wrap">
   <h1>🤖 Claude Token Tracker</h1>
   <p class="sub"><span class="refresh-dot"></span>Auto-refreshes every 15s</p>
+  <!-- Admin -->
 
   <!-- Primary (5-hour) card -->
   <div class="card">
@@ -647,7 +648,7 @@ input:checked + .tog-track:before{transform:translateX(18px);background:#fff}
         <div class="field-desc" style="margin-bottom:12px">Sync via GitHub Gist. Create a Personal Access Token with <code style="background:#21262d;padding:1px 5px;border-radius:3px">gist</code> scope and paste it below.</div>
         <div class="lim-field" style="margin-bottom:16px">
           <label>Personal Access Token</label>
-          <input type="password" id="github-pat" class="lim-in" placeholder="ghp_…" autocomplete="off">
+          <input type="password" id="github-pat" class="lim-in" placeholder="ghp_…" autocomplete="off" oninput="_limDirty=true">
         </div>
         <div id="device-labels-section">
           <div class="field-desc" style="margin-bottom:8px">Device labels (shown in graphs)</div>
@@ -725,7 +726,9 @@ async function refresh(){
   try{
     const [sRes,cRes] = await Promise.all([fetch('/api/state'),fetch('/api/config')]);
     const s = await sRes.json();
-    const c = await cRes.json();
+    let c = await cRes.json();
+    // Don't overwrite settings the user has changed but not saved yet.
+    if(_limDirty) ['warn_at','stop_at','limit_h5','limit_h24','limit_d7','limit_d30','multi_user'].forEach(k => c = {...c, [k]: cfg[k]});
     cfg = c;
 
     const w   = s.windows || {};
@@ -846,8 +849,8 @@ function _renderDeviceLabels(devices, gists, device_names){
 
 function setWarn(v,val=true){ v=parseInt(v); document.getElementById('ws').value=v; document.getElementById('wi').value=v; document.getElementById('warn-disp').textContent=v+'%'; cfg.warn_at=v; if(val)doValidate(); }
 function setStop(v,val=true){ v=parseInt(v); document.getElementById('ss').value=v; document.getElementById('si').value=v; document.getElementById('stop-disp').textContent=v+'%'; cfg.stop_at=v; if(val)doValidate(); }
-function onWarn(v){ setWarn(v); }
-function onStop(v){ setStop(v); }
+function onWarn(v){ _limDirty=true; setWarn(v); }
+function onStop(v){ _limDirty=true; setStop(v); }
 function onLim(k,v){ _limDirty=true; cfg['limit_'+k]=parseInt(v); }
 
 function doValidate(){
@@ -888,6 +891,9 @@ async function doSave(){
       _limDirty=false;
       setTimeout(()=>{btn.className='btn-save';btn.textContent='Save Settings';btn.disabled=false;msg.textContent='';},2500);
       refresh();
+    } else {
+      msg.textContent = r.status===409 ? (await r.json()).error : 'Error saving';
+      btn.disabled=false; btn.textContent='Save Settings';
     }
   }catch(e){ msg.textContent='Error saving'; btn.disabled=false; btn.textContent='Save Settings'; }
 }
@@ -1264,13 +1270,29 @@ setInterval(refresh, 15000);
 # ─── HTTP Server ─────────────────────────────────────────────────────────────
 
 class Handler(BaseHTTPRequestHandler):
+    def _is_local(self):
+        """Only the dashboard itself may call the API: /api/config includes the GitHub
+        token. Rejects other websites (Origin) and DNS rebinding (Host)."""
+        port   = self.server.server_address[1]
+        hosts  = {f"localhost:{port}", f"127.0.0.1:{port}"}
+        origin = self.headers.get("Origin")
+        if self.headers.get("Host") in hosts and (
+                origin is None or origin in {f"http://{h}" for h in hosts}):
+            return True
+        self.send_response(403); self.end_headers()
+        return False
+
     def do_GET(self):
+        if not self._is_local():
+            return
+        if admin_web.handle(self):
+            return
         if self.path == "/":
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(SETTINGS_HTML.encode())
+            self.wfile.write(admin_web.inject(SETTINGS_HTML).encode())
             return
         elif self.path == "/api/state":
             state  = load_state()
@@ -1284,6 +1306,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers()
 
     def do_POST(self):
+        if not self._is_local():
+            return
+        if admin_web.handle(self):
+            return
         if self.path == "/api/config":
             length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(length)
@@ -1293,8 +1319,14 @@ class Handler(BaseHTTPRequestHandler):
                 stop = int(data["stop_at"])
                 if not (0 < warn < stop <= 100):
                     self.send_response(400); self.end_headers(); return
+                # Graphs group usage by label, so two devices can't share one.
+                if admin_web.has_duplicates(dict(data.get("devices", {})).values()):
+                    self._respond(409, "application/json",
+                                  json.dumps({"error": admin_web.NAME_TAKEN}).encode())
+                    return
 
-                # Preserve fields managed by hook.py (gists dict)
+                # gists and registry_gist_id belong to hook.py, so they aren't listed
+                # here and save_config leaves them alone.
                 existing = load_config()
                 cfg = {
                     "warn_at":    warn,
@@ -1305,8 +1337,6 @@ class Handler(BaseHTTPRequestHandler):
                     "limit_d30":  int(data.get("limit_d30",  35_000_000)),
                     "github_pat": str(data.get("github_pat", existing.get("github_pat", ""))),
                     "devices":    dict(data.get("devices",   existing.get("devices", {}))),
-                    "gists":            existing.get("gists", {}),          # never overwritten by dashboard
-                    "registry_gist_id": existing.get("registry_gist_id", ""),  # preserved from hook.py
                     "multi_user":       bool(data.get("multi_user", existing.get("multi_user", False))),
                 }
                 save_config(cfg)
@@ -1330,17 +1360,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_response(404); self.end_headers()
 
-    def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
-
     def _respond(self, code, ctype, body):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
 
@@ -1405,9 +1427,10 @@ class TrackerApp(rumps.App):
         old = config.get("limit_d7") or 0
         if old and abs(limit_d7 - old) / old < 0.01:
             return config
-        config.update(limit_d7=limit_d7, limit_h24=round(limit_d7 / 7),
-                      limit_d30=round(limit_d7 * 30 / 7))
-        save_config(config)
+        limits = {"limit_d7": limit_d7, "limit_h24": round(limit_d7 / 7),
+                  "limit_d30": round(limit_d7 * 30 / 7)}
+        config.update(limits)
+        save_config(limits)  # only these keys: `config` may be out of date by now
         return config
 
     def _tick(self, _):
