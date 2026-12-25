@@ -1,5 +1,5 @@
 """Shared test setup: every test runs in a temp folder, with GitHub cut off."""
-import io, json, os, shutil, sys, tempfile, time, unittest
+import io, json, os, shutil, sys, tempfile, time, unittest, urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from unittest import mock
@@ -10,8 +10,38 @@ sys.path.insert(0, ROOT)
 import admin_core, admin_web, app, hook, install_limits, limit_hook, statusline_hook
 
 
-def offline(*_, **__):
+_real_urlopen = urllib.request.urlopen
+
+
+def offline(request, *args, **kwargs):
+    """Stands in for urlopen: the local test server works, the internet doesn't."""
+    url = getattr(request, "full_url", request)
+    if url.startswith("http://localhost:"):
+        return _real_urlopen(request, *args, **kwargs)
     raise OSError("tests must not use the network")
+
+
+class FakeGitHub:
+    """Answers the gist API from memory, at the urlopen level."""
+    def __init__(self):
+        self.gists = {}
+
+    def __call__(self, request, *args, **kwargs):
+        url, method = request.full_url, request.get_method()
+        assert url.startswith("https://api.github.com/gists"), url
+        body = json.loads(request.data) if request.data else None
+        if method == "POST":
+            gist_id = f"gist{len(self.gists) + 1:08d}"
+            self.gists[gist_id] = body["files"]
+            reply = {"id": gist_id}
+        elif "per_page" in url:
+            reply = [{"id": i, "files": f} for i, f in self.gists.items()]
+        else:
+            gist_id = url.rsplit("/", 1)[1]
+            if method == "PATCH":
+                self.gists[gist_id].update(body["files"])
+            reply = {"files": self.gists[gist_id]}
+        return io.BytesIO(json.dumps(reply).encode())
 
 
 class TempCase(unittest.TestCase):
@@ -25,15 +55,18 @@ class TempCase(unittest.TestCase):
         os.makedirs(self.projects)
         patches = {
             hook: dict(BASE_DIR=self.dir, CONFIG_FILE=self.config, DEBUG_FILE=p("debug.log"),
-                       STATE_FILE=self.state, PROJECTS_DIR=self.projects, _urlopen=offline),
+                       STATE_FILE=self.state, PROJECTS_DIR=self.projects),
             statusline_hook: dict(BASE_DIR=self.dir, RATE_FILE=self.rate, STATE_FILE=self.state),
             app: dict(BASE_DIR=self.dir, CONFIG_FILE=self.config, RATE_FILE=self.rate,
                       STATE_FILE=self.state, _LOCAL_STATE_FILE=self.state,
-                      ICON_SLOT=[p("a.png"), p("b.png")], _gist_urlopen=offline),
+                      ICON_SLOT=[p("a.png"), p("b.png")]),
             admin_core: dict(BASE_DIR=self.dir, CONFIG_FILE=self.config, RATE_FILE=self.rate,
                              CACHE_FILE=p("limits_cache.json")),
             install_limits: dict(BASE=self.dir, CONFIG=self.config, SETTINGS=p("settings.json")),
         }
+        network = mock.patch("urllib.request.urlopen", offline)
+        network.start()
+        self.addCleanup(network.stop)
         for module, values in patches.items():
             patcher = mock.patch.multiple(module, **values)
             patcher.start()

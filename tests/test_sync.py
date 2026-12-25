@@ -1,0 +1,66 @@
+"""Multi-device sync: hook.py uploads this device, app.py reads the others."""
+import json, unittest
+from unittest import mock
+
+from tests.support import FakeGitHub, TempCase, app, hook
+
+STATE = {"daily_buckets": {"2026-01-01": 7, "2026-01-02": 0}}
+
+
+class Sync(TempCase):
+    def setUp(self):
+        super().setUp()
+        self.github = FakeGitHub()
+        patcher = mock.patch("urllib.request.urlopen", self.github)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def push(self):
+        hook.push_gist(STATE, app.load_config())
+        app._file_cache.update(config_mtime=None, config=None)
+
+    def test_first_push_creates_device_and_registry_gists(self):
+        self.write(self.config, {"github_pat": "t", "multi_user": True})
+        self.push()
+        self.assertEqual(len(self.github.gists), 2)
+        config = self.read(self.config)
+        device = config["gists"][hook.HOSTNAME]
+        registry = self.github.gists[config["registry_gist_id"]]
+        self.assertEqual(json.loads(registry[hook.REGISTRY_FILENAME]["content"])
+                         ["devices"][hook.HOSTNAME]["gist_id"], device)
+        self.push()  # later pushes update the same two gists
+        self.assertEqual(len(self.github.gists), 2)
+
+    def test_second_device_joins_the_existing_registry(self):
+        self.write(self.config, {"github_pat": "t", "multi_user": True})
+        self.push()
+        self.write(self.config, {"github_pat": "t", "multi_user": True})
+        with mock.patch.object(hook, "HOSTNAME", "other-pc"):
+            app._file_cache.update(config_mtime=None, config=None)
+            self.push()
+        self.assertEqual(len(self.github.gists), 3)
+
+    def test_nothing_is_sent_when_sync_is_off(self):
+        self.write(self.config, {"github_pat": "t", "multi_user": False})
+        self.push()
+        self.assertEqual(self.github.gists, {})
+
+    def test_app_reads_other_devices_under_their_labels(self):
+        self.write(self.config, {"github_pat": "t", "multi_user": True,
+                                 "devices": {"other-pc": "Shanku"}})
+        with mock.patch.object(hook, "HOSTNAME", "other-pc"):
+            self.push()
+        app._file_cache.update(config_mtime=None, config=None)
+        app._fetch_remote_gists()
+        self.assertEqual(app._remote_cache["device_buckets"], {"2026-01-01": {"Shanku": 7}})
+        self.assertEqual(app._remote_cache["device_names"], {"other-pc": "Shanku"})
+
+    def test_app_survives_github_being_down(self):
+        self.write(self.config, {"github_pat": "t"})
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
+            app._fetch_remote_gists()
+        self.assertEqual(app._remote_cache["device_buckets"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()
