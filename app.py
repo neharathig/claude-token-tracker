@@ -491,6 +491,7 @@ input:checked + .tog-track:before{transform:translateX(18px);background:#fff}
 <div class="wrap">
   <h1>🤖 Claude Token Tracker</h1>
   <p class="sub"><span class="refresh-dot"></span>Auto-refreshes every 15s</p>
+  <!-- Admin -->
 
   <!-- Primary (5-hour) card -->
   <div class="card">
@@ -667,7 +668,6 @@ input:checked + .tog-track:before{transform:translateX(18px);background:#fff}
       <button onclick="doQuit()" style="padding:7px 14px;background:transparent;color:#484f58;border:1px solid #21262d;border-radius:6px;font-size:.8rem;cursor:pointer">⏻ Quit App</button>
     </div>
   </div>
-  <!-- After settings -->
 </div>
 
 <script>

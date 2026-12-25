@@ -6,7 +6,7 @@ import admin_core as core
 SESSION_SECONDS = 30 * 60
 _sessions = {}  # token -> expiry
 _HTML = os.path.join(core.BASE_DIR, "admin_card.html")
-_MARKER = "<!-- After settings -->"
+_MARKER = "<!-- Admin -->"
 
 
 NAME_TAKEN = "This name is already taken. Try another name."
@@ -19,7 +19,7 @@ def has_duplicates(names):
 
 
 def inject(page):
-    """Add the admin card below the settings card. On any problem, serve the page unchanged."""
+    """Add the admin button and its hidden panel under the title. On any problem, serve the page unchanged."""
     try:
         if not core.IS_MAC:
             return page

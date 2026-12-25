@@ -4,13 +4,16 @@
   .adm-row input:not([type=checkbox]),.adm-in{padding:6px 10px;background:#0d1117;border:1px solid #30363d;border-radius:6px;color:#fff;font-size:.85rem}
   .adm-dev{border-top:1px solid #21262d;margin-top:16px;padding-top:6px}
   .adm-btn{padding:6px 14px;background:transparent;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;font-size:.8rem;cursor:pointer}
+  .wrap{position:relative}
+  #adm-open{position:absolute;top:0;right:0}
   .adm-btn.go{background:#238636;border-color:#238636;color:#fff;font-weight:600}
   </style>
-  <details class="card" id="adm-card">
-    <summary class="section-title" style="margin:0;cursor:pointer">🔐 Admin: Device Limits</summary>
-    <div id="adm-body" class="field-desc" style="margin-top:14px">Loading…</div>
+  <button type="button" class="adm-btn" id="adm-open" aria-controls="adm-card" aria-expanded="false">🔐 Admin</button>
+  <div class="card" id="adm-card" style="border-color:#1f6feb" hidden>
+    <div class="section-title">🔐 Admin: Device Limits</div>
+    <div id="adm-body" class="field-desc">Loading…</div>
     <div id="adm-msg" class="adm-row" role="status"></div>
-  </details>
+  </div>
   <script>
   (()=>{
     const body=document.getElementById('adm-body'), msg=document.getElementById('adm-msg');
@@ -83,6 +86,11 @@
     }
     // Nothing is fetched until someone opens the section.
     const card=document.getElementById('adm-card');
-    card.addEventListener('toggle',()=>{if(card.open) load();});
+    const opener=document.getElementById('adm-open');
+    opener.addEventListener('click',()=>{
+      card.hidden=!card.hidden;
+      opener.setAttribute('aria-expanded',String(!card.hidden));
+      if(!card.hidden) load();
+    });
   })();
   </script>
