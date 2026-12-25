@@ -41,6 +41,16 @@ class Data(TempCase):
         self.assertTrue(os.path.getsize(first) and os.path.getsize(second))
 
 
+    def test_broken_config_is_logged_and_missing_one_is_not(self):
+        app.load_config()
+        self.assertFalse(os.path.exists(app.hook.DEBUG_FILE))
+        with open(self.config, "w") as f:
+            f.write("{broken")
+        self.assertEqual(app.load_config(), app.DEFAULT_CONFIG)
+        with open(app.hook.DEBUG_FILE) as f:
+            self.assertIn("config.json unreadable", f.read())
+
+
 class MenuBar(TempCase):
     def tick(self, pct, resets_in=3600, last=0.0):
         """Run one menu bar refresh, given the percentage shown before it."""

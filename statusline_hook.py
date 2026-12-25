@@ -17,6 +17,17 @@ STATE_FILE = os.path.join(BASE_DIR, f"state_{_HOSTNAME}.json")  # read-only here
 if not os.path.exists(STATE_FILE):
     STATE_FILE = os.path.join(BASE_DIR, "state.json")  # legacy fallback
 
+STALE_AFTER   = 10 * 60  # seconds before an unrefreshed reading is marked stale
+MIN_WEEK_PCT  = 2        # below this the weekly % is too coarse to derive limits from
+
+def _log(message):
+    """Record a problem in hook_debug.log. Imported late: this runs on every prompt."""
+    try:
+        import hook
+        hook.log(f"statusline: {message}")
+    except Exception:
+        pass
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -46,7 +57,7 @@ def main():
             if updated_at:
                 from datetime import timezone as _tz
                 age = (datetime.now(_tz.utc) - datetime.fromisoformat(updated_at)).total_seconds()
-                if age < 600:  # fresh enough — leave file untouched
+                if age < STALE_AFTER:  # fresh enough — leave file untouched
                     return
             # Stale: keep all existing fields, just mark as stale
             stale = {**existing, "stale": True, "updated_at": datetime.now(timezone.utc).isoformat()}
@@ -57,9 +68,10 @@ def main():
             with os.fdopen(fd, "w") as f:
                 json.dump(stale, f)
             os.replace(tmp, RATE_FILE)
-        except Exception:
+        except Exception as e:
+            _log(f"could not mark reading stale: {e}")
             try: os.unlink(tmp)
-            except: pass
+            except OSError: pass
         return
 
     # Several Claude Code sessions share this one file. An idle session keeps reporting
@@ -120,7 +132,7 @@ def main():
             _multi = json.load(f).get("multi_user", False)
     except Exception:
         _multi = False
-    if s7pct and s7pct > 2 and tokens_d7 > 0 and not _multi:
+    if s7pct and s7pct > MIN_WEEK_PCT and tokens_d7 > 0 and not _multi:
         limit_d7  = round(tokens_d7 / (s7pct / 100))
         limit_h24 = round(limit_d7 / 7)
         limit_d30 = round(limit_d7 * 30 / 7)   # 4 weeks + 2 days = 30/7 × 7d limit
@@ -138,8 +150,8 @@ def main():
         try:
             config_store.update(os.path.join(BASE_DIR, "config.json"),
                                 lambda config: config.update(computed))
-        except Exception:
-            pass
+        except Exception as e:
+            _log(f"limits not saved: {e}")
 
     # Atomic write to rate_state.json
     fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
@@ -147,9 +159,10 @@ def main():
         with os.fdopen(fd, "w") as f:
             json.dump(rate, f, indent=2)
         os.replace(tmp, RATE_FILE)
-    except Exception:
+    except Exception as e:
+        _log(f"rate_state.json not written: {e}")
         try: os.unlink(tmp)
-        except: pass
+        except OSError: pass
 
 if __name__ == "__main__":
     main()

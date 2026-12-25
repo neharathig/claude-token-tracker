@@ -4,6 +4,10 @@ import json, os, secrets, time
 import admin_core as core
 
 SESSION_SECONDS = 30 * 60
+MAX_NAME_LENGTH = 40
+MIN_PASSWORD    = 8
+MARGIN_RANGE    = (1.0, 30.0)  # warning margin, in percentage points
+LOGIN_DELAY     = 1            # seconds, slows password guessing
 _sessions = {}  # token -> expiry
 _HTML = os.path.join(core.BASE_DIR, "admin_card.html")
 _MARKER = "<!-- Admin -->"
@@ -89,8 +93,8 @@ def _known_devices(data):
             registry = json.loads(files["claude_tracker_registry.json"]["content"])
             for h in registry.get("devices", {}):
                 found.setdefault(h, "")
-        except Exception:
-            pass
+        except Exception as e:
+            core.hook.log(f"admin: device registry unreadable: {e}")
     # A renamed computer shows up in multi-device sync under its new name: same device.
     for device, report in data.get("reports", {}).items():
         if report.get("hostname") not in (None, device):
@@ -117,7 +121,7 @@ def _view(data):
 def _clean(devices):
     out = {}
     for d in devices:
-        rules = {"name": str(d["name"]).strip()[:40] or d["host"], "os": str(d.get("os", "")),
+        rules = {"name": str(d["name"]).strip()[:MAX_NAME_LENGTH] or d["host"], "os": str(d.get("os", "")),
                  "admin": bool(d.get("admin")) and d.get("os") == "Darwin"}
         for w in core.WINDOWS:
             rules[w] = {"on": bool(d[w]["on"]),
@@ -144,8 +148,8 @@ def route(method, path, body, session):
         if policy.get("admin"):
             return 409, {"error": "An admin already exists. Sign in instead."}
         admin_id, password = str(body.get("id", "")).strip(), str(body.get("password", ""))
-        if not admin_id or len(password) < 8:
-            return 400, {"error": "Enter an ID and a password of at least 8 characters."}
+        if not admin_id or len(password) < MIN_PASSWORD:
+            return 400, {"error": "Enter an ID and a password of at least %d characters." % MIN_PASSWORD}
         salt = secrets.token_hex(16)
         rules = _default_rules(core.HOST, "Darwin")
         rules["admin"] = True
@@ -156,7 +160,7 @@ def route(method, path, body, session):
 
     if method == "POST" and path == "/admin/login":
         if not core.check_login(policy, str(body.get("id", "")), str(body.get("password", ""))):
-            time.sleep(1)
+            time.sleep(LOGIN_DELAY)
             return 401, {"error": "Wrong ID or password."}
         if not mine.get("admin"):
             return 403, {"error": "This Mac is not an admin. Add it from an existing admin Mac."}
@@ -172,7 +176,7 @@ def route(method, path, body, session):
         if not any(d["admin"] for d in devices.values()):
             return 400, {"error": "At least one Mac must stay admin."}
         policy["devices"] = devices
-        policy["margin"] = max(1.0, min(30.0, float(body["margin"])))
+        policy["margin"] = max(MARGIN_RANGE[0], min(MARGIN_RANGE[1], float(body["margin"])))
         core.save_policy(data["gist_id"], policy)
         return 200, {"ok": True}
 

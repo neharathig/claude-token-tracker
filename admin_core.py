@@ -23,6 +23,9 @@ WINDOWS     = {"h5": 5 * 3600, "d7": 7 * 86400}
 RATE_KEYS   = {"h5": ("official_pct", "resets_at"),
                "d7": ("seven_day_pct", "seven_day_resets_at")}
 SAME_RESET  = 120  # seconds of tolerance when matching windows
+API_TIMEOUT    = 6        # seconds; short, because a prompt waits on it
+MAX_GIST_PAGES = 10       # 100 gists a page
+HASH_ROUNDS    = 600_000  # PBKDF2; changing this invalidates the saved password
 ID_FILE     = os.path.join(BASE_DIR, "device_id")
 
 
@@ -71,7 +74,7 @@ def token():
 
 # ─── Gist ───────────────────────────────────────────────────────────────────
 
-def api(url, body=None, method="GET", timeout=6):
+def api(url, body=None, method="GET", timeout=API_TIMEOUT):
     req = urllib.request.Request(
         url, method=method,
         data=json.dumps(body).encode() if body is not None else None,
@@ -88,7 +91,7 @@ def find_gist():
     cached = read_json(CACHE_FILE).get("gist_id")
     if cached:
         return cached
-    for page in range(1, 11):
+    for page in range(1, MAX_GIST_PAGES + 1):
         gists = api(f"https://api.github.com/gists?per_page=100&page={page}")
         for g in gists:
             if POLICY_FILE in g.get("files", {}):
@@ -235,7 +238,7 @@ def status(used, rule, margin):
 
 def hash_password(password, salt_hex):
     return hashlib.pbkdf2_hmac("sha256", password.encode(),
-                               bytes.fromhex(salt_hex), 600_000).hex()
+                               bytes.fromhex(salt_hex), HASH_ROUNDS).hex()
 
 
 def check_login(policy, admin_id, password):

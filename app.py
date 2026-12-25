@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 
 import admin_web
 import config_store
+import hook
 
 import io as _io
 
@@ -42,6 +43,15 @@ except ImportError:
 BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 PORT        = 8765
+
+GIST_TIMEOUT    = 10        # seconds per GitHub request
+REMOTE_REFRESH  = 5 * 60    # seconds between fetches of other devices' usage
+WEEK_SECONDS    = 7 * 86400
+MIN_LIMIT_DRIFT = 0.01      # ignore recalculated limits that moved less than 1%
+# Used only when a settings request leaves a limit out; the dashboard sends all four.
+# These don't match DEFAULT_CONFIG; kept as they were.
+POST_FALLBACK_LIMITS = {"limit_h5": 900_000, "limit_h24": 2_000_000,
+                        "limit_d7": 10_000_000, "limit_d30": 35_000_000}
 
 _LOCAL_HOSTNAME   = socket.gethostname()
 _LOCAL_STATE_FILE = os.path.join(BASE_DIR, f"state_{_LOCAL_HOSTNAME}.json")
@@ -70,6 +80,13 @@ DEFAULT_CONFIG = {
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
 
+def _log(message):
+    """Record a problem in hook_debug.log. Logging must never stop the app."""
+    try:
+        hook.log(f"app: {message}")
+    except OSError:
+        pass
+
 _file_cache = {"config_mtime": None, "config": None,
                "state_mtime":  None, "rate_mtime": None, "state": None}
 
@@ -83,7 +100,10 @@ def load_config():
         _file_cache["config_mtime"] = mtime
         _file_cache["config"] = result
         return result
-    except Exception:
+    except FileNotFoundError:
+        return DEFAULT_CONFIG.copy()
+    except Exception as e:
+        _log(f"config.json unreadable, using defaults: {e}")
         return DEFAULT_CONFIG.copy()
 
 def save_config(updates):
@@ -91,8 +111,8 @@ def save_config(updates):
     try:
         config_store.update(CONFIG_FILE, lambda cfg: cfg.update(updates))
         _file_cache["config_mtime"] = None  # force reload on next tick
-    except Exception:
-        pass
+    except Exception as e:
+        _log(f"settings not saved: {e}")
 
 RATE_FILE = os.path.join(BASE_DIR, "rate_state.json")
 
@@ -120,8 +140,10 @@ def load_state():
     try:
         with open(RATE_FILE) as f:
             state.update(json.load(f))   # merge rate data on top — no race, separate files
-    except Exception:
+    except FileNotFoundError:
         pass
+    except Exception as e:
+        _log(f"rate_state.json unreadable: {e}")
 
     _file_cache["state_mtime"] = s_mtime
     _file_cache["rate_mtime"]  = r_mtime
@@ -144,7 +166,7 @@ def _gist_get_headers(pat):
         "User-Agent":    "claude-token-tracker/1.0",
     }
 
-def _gist_urlopen(req, timeout=10):
+def _gist_urlopen(req, timeout=GIST_TIMEOUT):
     return urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX)
 
 def _search_registry_gist(pat):
@@ -158,8 +180,8 @@ def _search_registry_gist(pat):
             for g in json.loads(resp.read()):
                 if REGISTRY_FILENAME in g.get("files", {}):
                     return g["id"]
-    except Exception:
-        pass
+    except Exception as e:
+        _log(f"registry search failed: {e}")
     return ""
 
 def _read_registry(registry_gist_id, pat):
@@ -175,7 +197,8 @@ def _read_registry(registry_gist_id, pat):
                 hostname: entry.get("gist_id", "")
                 for hostname, entry in registry.get("devices", {}).items()
             }
-    except Exception:
+    except Exception as e:
+        _log(f"registry read failed: {e}")
         return {}
 
 def _fetch_remote_gists():
@@ -223,8 +246,8 @@ def _fetch_remote_gists():
                         if isinstance(tok, (int, float)) and tok > 0:
                             merged.setdefault(day, {})[label] = int(tok)
                     names[hostname] = label
-        except Exception:
-            pass
+        except Exception as e:
+            _log(f"could not fetch usage for {label}: {e}")
 
     with _remote_lock:
         _remote_cache["last_fetch"]     = time.time()
@@ -235,7 +258,7 @@ def _maybe_refresh_remote():
     """Trigger a background refresh if >5 minutes have elapsed since last fetch."""
     with _remote_lock:
         last = _remote_cache["last_fetch"]
-    if time.time() - last > 300:
+    if time.time() - last > REMOTE_REFRESH:
         threading.Thread(target=_fetch_remote_gists, daemon=True).start()
 
 def _get_device_buckets(local_state, config):
@@ -445,10 +468,10 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = {
                     "warn_at":    warn,
                     "stop_at":    stop,
-                    "limit_h5":   int(data.get("limit_h5",   900_000)),
-                    "limit_h24":  int(data.get("limit_h24",  2_000_000)),
-                    "limit_d7":   int(data.get("limit_d7",   10_000_000)),
-                    "limit_d30":  int(data.get("limit_d30",  35_000_000)),
+                    "limit_h5":   int(data.get("limit_h5", POST_FALLBACK_LIMITS["limit_h5"])),
+                    "limit_h24":  int(data.get("limit_h24", POST_FALLBACK_LIMITS["limit_h24"])),
+                    "limit_d7":   int(data.get("limit_d7", POST_FALLBACK_LIMITS["limit_d7"])),
+                    "limit_d30":  int(data.get("limit_d30", POST_FALLBACK_LIMITS["limit_d30"])),
                     "github_pat": str(data.get("github_pat", existing.get("github_pat", ""))),
                     "devices":    dict(data.get("devices",   existing.get("devices", {}))),
                     "multi_user":       bool(data.get("multi_user", existing.get("multi_user", False))),
@@ -530,7 +553,7 @@ class TrackerApp(rumps.App):
         resets_at = state.get("seven_day_resets_at")
         if resets_at:
             # Count only days inside the current billing window, from every device.
-            start = datetime.fromtimestamp(resets_at - 7 * 86400).strftime("%Y-%m-%d")
+            start = datetime.fromtimestamp(resets_at - WEEK_SECONDS).strftime("%Y-%m-%d")
             days = [d for d in db if d >= start]
         else:
             days = sorted(db)[-7:]
@@ -539,7 +562,7 @@ class TrackerApp(rumps.App):
             return config
         limit_d7 = round(combined / (pct / 100))
         old = config.get("limit_d7") or 0
-        if old and abs(limit_d7 - old) / old < 0.01:
+        if old and abs(limit_d7 - old) / old < MIN_LIMIT_DRIFT:
             return config
         limits = {"limit_d7": limit_d7, "limit_h24": round(limit_d7 / 7),
                   "limit_d30": round(limit_d7 * 30 / 7)}
@@ -570,7 +593,7 @@ class TrackerApp(rumps.App):
         # official_pct == 0.0 is a valid reading (fresh billing window) — not "no data".
         if reset_expired or new_window:
             pct          = 0.0
-            total        = config.get("limit_h5", 2_340_000)
+            total        = config.get("limit_h5", DEFAULT_CONFIG["limit_h5"])
             used         = 0
             has_official = False
         elif official_pct is not None:
@@ -579,7 +602,7 @@ class TrackerApp(rumps.App):
             used         = pct
             has_official = True
         else:
-            total        = config.get("limit_h5", 2_340_000)
+            total        = config.get("limit_h5", DEFAULT_CONFIG["limit_h5"])
             used         = (state.get("windows", {}).get("h5") or state.get("tokens_used") or 0)
             pct          = min(100.0, used / total * 100) if total else 0.0
             has_official = False
@@ -618,7 +641,7 @@ class TrackerApp(rumps.App):
             self._updated_item.title = f"Updated {ago}"
 
         actual_used  = state.get("windows", {}).get("h5") or state.get("tokens_used") or 0
-        actual_limit = config.get("limit_h5", 3_454_000)
+        actual_limit = config.get("limit_h5", DEFAULT_CONFIG["limit_h5"])
         if 0 <= self._last_pct < warn <= pct:
             subprocess.Popen(["afplay", "/System/Library/Sounds/Glass.aiff"])
             rumps.notification(

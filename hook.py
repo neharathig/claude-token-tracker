@@ -25,11 +25,14 @@ DEBUG_FILE   = os.path.join(BASE_DIR, "hook_debug.log")
 HOSTNAME          = socket.gethostname()
 STATE_FILE        = os.path.join(BASE_DIR, f"state_{HOSTNAME}.json")
 REGISTRY_FILENAME = "claude_tracker_registry.json"
+MAX_LOG_BYTES     = 500_000
+GIST_TIMEOUT      = 10          # seconds per GitHub request
+DEFAULT_LIMIT_H5  = 3_454_000   # same as app.DEFAULT_CONFIG
 
 def log(msg):
     try:
-        if os.path.exists(DEBUG_FILE) and os.path.getsize(DEBUG_FILE) > 500_000:
-            with open(DEBUG_FILE, "w") as f:  # truncate when > 500 KB
+        if os.path.exists(DEBUG_FILE) and os.path.getsize(DEBUG_FILE) > MAX_LOG_BYTES:
+            with open(DEBUG_FILE, "w") as f:  # truncate
                 f.write(f"{datetime.now().strftime('%H:%M:%S')} [log rotated]\n")
     except Exception:
         pass
@@ -141,7 +144,7 @@ def _gist_headers(pat):
         "User-Agent":    "claude-token-tracker/1.0",
     }
 
-def _urlopen(req, timeout=10):
+def _urlopen(req, timeout=GIST_TIMEOUT):
     return urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX)
 
 def _search_for_registry(headers):
@@ -308,7 +311,7 @@ def main():
         now             = datetime.now(timezone.utc)
         all_rows, new_cache = scan_all(file_cache)
         windows         = bucket(all_rows, now)
-        limit_h5        = int(config.get("limit_h5", 3_454_000))
+        limit_h5        = int(config.get("limit_h5", DEFAULT_LIMIT_H5))
 
         pct_h5 = windows['h5'] / limit_h5 * 100 if limit_h5 else 0
         log(f"5h={windows['h5']:,}  limit={limit_h5:,}  pct={pct_h5:.1f}%  24h={windows['h24']:,}")
@@ -341,7 +344,7 @@ def main():
             os.replace(tmp, STATE_FILE)
         except Exception as e:
             try: os.unlink(tmp)
-            except: pass
+            except OSError: pass
             log(f"ERROR writing state: {e}")
             return
 
