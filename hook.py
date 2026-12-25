@@ -165,67 +165,61 @@ def _save_config_updates(updates):
     except Exception as e:
         log(f"ERROR saving config: {e}")
 
+def _push_device_gist(client, state, config, cfg_updates):
+    """Upload this device's state, creating its gist on first run. Returns the gist ID."""
+    files   = {f"state_{HOSTNAME}.json": json.dumps(state, indent=2)}
+    gist_id = config.get("gists", {}).get(HOSTNAME, "")
+    if gist_id:
+        client.update(gist_id, files)
+        log(f"device gist updated: {gist_id[:8]}…")
+    else:
+        gist_id = client.create(f"Claude Token Tracker — {HOSTNAME}", files)
+        cfg_updates.setdefault("gists", {})[HOSTNAME] = gist_id
+        log(f"device gist created: {gist_id[:8]}…")
+    return gist_id
+
+def _find_or_create_registry(client, config):
+    """ID of the shared registry gist, or a false value if it can't be had right now."""
+    registry_id = config.get("registry_gist_id", "") or _search_for_registry(client)
+    if registry_id == "":  # None: unknown, so don't create a second one
+        try:
+            registry_id = client.create(
+                "Claude Token Tracker — Device Registry",
+                {REGISTRY_FILENAME: json.dumps({"devices": {}}, indent=2)})
+            log(f"registry gist created: {registry_id[:8]}…")
+        except Exception as e:
+            log(f"registry gist creation failed: {e}")
+    return registry_id
+
 def push_gist(state, config):
     """
-    Three-step sync:
-      1. Push this device's state to its own private Gist (create on first run).
-      2. Find or create the shared Registry Gist for the account.
-      3. Write this device's Gist ID into the registry so other devices discover it.
+    Sync this device: push its state to its own private gist, find or create the shared
+    registry gist, and list this device there so the others can discover it.
     """
     pat = config.get("github_pat", "").strip()
     if not pat or not config.get("multi_user", False):
         return
-
-    client       = GistClient(pat)
-    filename     = f"state_{HOSTNAME}.json"
-    content      = json.dumps(state, indent=2)
-    cfg_updates  = {}
-
-    # ── 1. Push own device Gist ──────────────────────────────────────────────
-    device_gist_id = config.get("gists", {}).get(HOSTNAME, "")
+    client      = GistClient(pat)
+    cfg_updates = {}
     try:
-        if device_gist_id:
-            client.update(device_gist_id, {filename: content})
-            log(f"device gist updated: {device_gist_id[:8]}…")
-        else:
-            device_gist_id = client.create(f"Claude Token Tracker — {HOSTNAME}",
-                                           {filename: content})
-            cfg_updates.setdefault("gists", {})[HOSTNAME] = device_gist_id
-            log(f"device gist created: {device_gist_id[:8]}…")
+        device_gist_id = _push_device_gist(client, state, config, cfg_updates)
     except Exception as e:
         log(f"device gist push failed: {e}")
-        return   # don't proceed to registry if device push failed
+        return
 
-    # ── 2. Find or create Registry Gist ─────────────────────────────────────
-    registry_gist_id = config.get("registry_gist_id", "")
-    if not registry_gist_id:
-        registry_gist_id = _search_for_registry(client)
-    if registry_gist_id == "":  # None: unknown, so don't create a second one
+    registry_id = _find_or_create_registry(client, config)
+    if registry_id:
+        cfg_updates["registry_gist_id"] = registry_id
         try:
-            registry_gist_id = client.create(
-                "Claude Token Tracker — Device Registry",
-                {REGISTRY_FILENAME: json.dumps({"devices": {}}, indent=2)})
-            log(f"registry gist created: {registry_gist_id[:8]}…")
-        except Exception as e:
-            log(f"registry gist creation failed: {e}")
-
-    if registry_gist_id:
-        cfg_updates["registry_gist_id"] = registry_gist_id
-
-    # ── 3. Update registry with this device's entry ──────────────────────────
-    if registry_gist_id:
-        try:
-            _update_registry(registry_gist_id, device_gist_id, client)
+            _update_registry(registry_id, device_gist_id, client)
         except Exception as e:
             log(f"registry update failed: {e}")
-
-    # ── 4. Persist any new IDs to config.json ───────────────────────────────
     if cfg_updates:
         _save_config_updates(cfg_updates)
 
 
-def main():
-    # Migrate legacy state.json → state_<hostname>.json on first run
+def _migrate_legacy_state():
+    """state.json → state_<hostname>.json, on first run."""
     legacy = os.path.join(BASE_DIR, "state.json")
     if os.path.exists(legacy) and not os.path.exists(STATE_FILE):
         try:
@@ -234,73 +228,74 @@ def main():
         except Exception as e:
             log(f"migration failed: {e}")
 
+def _read_or_empty(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def _daily_totals(rows, now):
+    """Tokens per UTC day for the last seven days."""
+    daily = {(now - timedelta(days=6 - i)).strftime("%Y-%m-%d"): 0 for i in range(7)}
+    for ts, tok in rows:
+        day = ts.strftime("%Y-%m-%d")
+        if day in daily:
+            daily[day] += tok
+    return daily
+
+def build_state(state, config, session_id):
+    """Scan the logs and return the new contents of this device's state file."""
+    file_cache = {k: v for k, v in state.get("file_cache", {}).items() if os.path.exists(k)}
+    now = datetime.now(timezone.utc)
+    rows, new_cache = scan_all(file_cache)
+    windows  = bucket(rows, now)
+    limit_h5 = int(config.get("limit_h5", DEFAULT_LIMIT_H5))
+    pct_h5   = windows['h5'] / limit_h5 * 100 if limit_h5 else 0
+    log(f"5h={windows['h5']:,}  limit={limit_h5:,}  pct={pct_h5:.1f}%  24h={windows['h24']:,}")
+    return {
+        **state,
+        "tokens_used":     windows["h5"],
+        "tokens_left":     max(0, limit_h5 - windows["h5"]),
+        "last_updated":    now.isoformat(),
+        "total_budget":    limit_h5,
+        "windows":         windows,
+        "daily_buckets":   _daily_totals(rows, now),
+        "file_cache":      new_cache,
+        "current_session": session_id,
+        "hostname":        HOSTNAME,
+    }
+
+def _write_state(state):
+    fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp, STATE_FILE)
+        return True
+    except Exception as e:
+        try: os.unlink(tmp)
+        except OSError: pass
+        log(f"ERROR writing state: {e}")
+        return False
+
+def main():
+    _migrate_legacy_state()
     try:
         data = json.load(sys.stdin)
     except Exception as e:
         log(f"ERROR reading stdin: {e}")
         return
-
     session_id = data.get("session_id", "unknown")
     log(f"fired session={session_id[:12]}…")
 
+    config = _read_or_empty(CONFIG_FILE)
+    state  = _read_or_empty(STATE_FILE)
     try:
-        with open(CONFIG_FILE) as f:
-            config = json.load(f)
-    except Exception:
-        config = {}
-
-    try:
-        with open(STATE_FILE) as f:
-            state = json.load(f)
-    except Exception:
-        state = {}
-
-    try:
-        file_cache      = {k: v for k, v in state.get("file_cache", {}).items() if os.path.exists(k)}
-        now             = datetime.now(timezone.utc)
-        all_rows, new_cache = scan_all(file_cache)
-        windows         = bucket(all_rows, now)
-        limit_h5        = int(config.get("limit_h5", DEFAULT_LIMIT_H5))
-
-        pct_h5 = windows['h5'] / limit_h5 * 100 if limit_h5 else 0
-        log(f"5h={windows['h5']:,}  limit={limit_h5:,}  pct={pct_h5:.1f}%  24h={windows['h24']:,}")
-
-        daily = {}
-        for i in range(7):
-            day = (now - timedelta(days=6-i)).strftime("%Y-%m-%d")
-            daily[day] = 0
-        for ts, tok in all_rows:
-            day = ts.strftime("%Y-%m-%d")
-            if day in daily:
-                daily[day] += tok
-
-        new_state = {
-            **state,
-            "tokens_used":  windows["h5"],
-            "tokens_left":  max(0, limit_h5 - windows["h5"]),
-            "last_updated": now.isoformat(),
-            "total_budget": limit_h5,
-            "windows":      windows,
-            "daily_buckets": daily,
-            "file_cache":   new_cache,
-            "current_session": session_id,
-            "hostname":     HOSTNAME,
-        }
-        fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(new_state, f, indent=2)
-            os.replace(tmp, STATE_FILE)
-        except Exception as e:
-            try: os.unlink(tmp)
-            except OSError: pass
-            log(f"ERROR writing state: {e}")
-            return
-
-        # Push to GitHub Gist (omit file_cache — too large, not needed remotely)
-        gist_state = {k: v for k, v in new_state.items() if k != "file_cache"}
-        push_gist(gist_state, config)
-
+        new_state = build_state(state, config, session_id)
+        if _write_state(new_state):
+            # file_cache is too large to sync and not needed by other devices
+            push_gist({k: v for k, v in new_state.items() if k != "file_cache"}, config)
     except Exception as e:
         log(f"ERROR in main scan: {e}")
 

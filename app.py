@@ -372,6 +372,21 @@ with open(os.path.join(BASE_DIR, "dashboard.html"), encoding="utf-8") as _page:
 
 # ─── HTTP Server ─────────────────────────────────────────────────────────────
 
+def settings_from_request(data, warn, stop, existing):
+    """
+    The settings the dashboard may change. gists and registry_gist_id belong to hook.py,
+    so they aren't listed and save_config leaves them alone.
+    """
+    limits = {k: int(data.get(k, fallback)) for k, fallback in POST_FALLBACK_LIMITS.items()}
+    return {
+        "warn_at":    warn,
+        "stop_at":    stop,
+        **limits,
+        "github_pat": str(data.get("github_pat", existing.get("github_pat", ""))),
+        "devices":    dict(data.get("devices", existing.get("devices", {}))),
+        "multi_user": bool(data.get("multi_user", existing.get("multi_user", False))),
+    }
+
 class Handler(BaseHTTPRequestHandler):
     def _is_local(self):
         """Only the dashboard itself may call the API: /api/config includes the GitHub
@@ -413,55 +428,46 @@ class Handler(BaseHTTPRequestHandler):
             return
         if admin_web.handle(self):
             return
-        if self.path == "/api/config":
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length)
-            try:
-                data = json.loads(body)
-                warn = int(data["warn_at"])
-                stop = int(data["stop_at"])
-                if not (0 < warn < stop <= 100):
-                    self.send_response(400); self.end_headers(); return
-                # Graphs group usage by label, so two devices can't share one.
-                if admin_web.has_duplicates(dict(data.get("devices", {})).values()):
-                    self._respond(409, "application/json",
-                                  json.dumps({"error": admin_web.NAME_TAKEN}).encode())
-                    return
-
-                # gists and registry_gist_id belong to hook.py, so they aren't listed
-                # here and save_config leaves them alone.
-                existing = load_config()
-                cfg = {
-                    "warn_at":    warn,
-                    "stop_at":    stop,
-                    "limit_h5":   int(data.get("limit_h5", POST_FALLBACK_LIMITS["limit_h5"])),
-                    "limit_h24":  int(data.get("limit_h24", POST_FALLBACK_LIMITS["limit_h24"])),
-                    "limit_d7":   int(data.get("limit_d7", POST_FALLBACK_LIMITS["limit_d7"])),
-                    "limit_d30":  int(data.get("limit_d30", POST_FALLBACK_LIMITS["limit_d30"])),
-                    "github_pat": str(data.get("github_pat", existing.get("github_pat", ""))),
-                    "devices":    dict(data.get("devices",   existing.get("devices", {}))),
-                    "multi_user":       bool(data.get("multi_user", existing.get("multi_user", False))),
-                }
-                save_config(cfg)
-                # Invalidate remote cache so new PAT/labels take effect promptly
-                with _remote_lock:
-                    _remote_cache["last_fetch"] = 0.0
-                self._respond(200, "application/json", b'{"ok":true}')
-            except Exception:
-                self.send_response(400); self.end_headers()
-        elif self.path == "/api/reset":
-            sf = _local_state_path()
-            with open(sf, "w") as f:
-                json.dump({"tokens_used": 0, "windows": {}, "last_updated": None}, f, indent=2)
-            with open(RATE_FILE, "w") as f:
-                json.dump({}, f, indent=2)
-            self._respond(200, "application/json", b'{"ok":true}')
-        elif self.path == "/api/quit":
-            self._respond(200, "application/json", b'{"ok":true}')
-            import threading as _t
-            _t.Thread(target=rumps.quit_application, daemon=True).start()
+        action = {"/api/config": self._save_settings,
+                  "/api/reset":  self._reset_usage,
+                  "/api/quit":   self._quit}.get(self.path)
+        if action:
+            action()
         else:
             self.send_response(404); self.end_headers()
+
+    def _save_settings(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        try:
+            data = json.loads(body)
+            warn = int(data["warn_at"])
+            stop = int(data["stop_at"])
+            if not (0 < warn < stop <= 100):
+                self.send_response(400); self.end_headers(); return
+            # Graphs group usage by label, so two devices can't share one.
+            if admin_web.has_duplicates(dict(data.get("devices", {})).values()):
+                self._respond(409, "application/json",
+                              json.dumps({"error": admin_web.NAME_TAKEN}).encode())
+                return
+            save_config(settings_from_request(data, warn, stop, load_config()))
+            # Refetch so a new token or label takes effect promptly
+            with _remote_lock:
+                _remote_cache["last_fetch"] = 0.0
+            self._respond(200, "application/json", b'{"ok":true}')
+        except Exception as e:
+            _log(f"settings request rejected: {type(e).__name__}")
+            self.send_response(400); self.end_headers()
+
+    def _reset_usage(self):
+        with open(_local_state_path(), "w") as f:
+            json.dump({"tokens_used": 0, "windows": {}, "last_updated": None}, f, indent=2)
+        with open(RATE_FILE, "w") as f:
+            json.dump({}, f, indent=2)
+        self._respond(200, "application/json", b'{"ok":true}')
+
+    def _quit(self):
+        self._respond(200, "application/json", b'{"ok":true}')
+        threading.Thread(target=rumps.quit_application, daemon=True).start()
 
     def _respond(self, code, ctype, body):
         self.send_response(code)
@@ -474,6 +480,62 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
+
+# ─── Menu bar text and alerts ────────────────────────────────────────────────
+
+def tokens_h5(state):
+    return state.get("windows", {}).get("h5") or state.get("tokens_used") or 0
+
+def read_usage(config, state, now_ts, new_window):
+    """
+    Returns (percent, used, total, is_official). Window expiry comes first, then
+    Anthropic's own percentage, then the token count from the logs. An official 0.0
+    is a real reading (fresh window), not "no data".
+    """
+    official_pct = state.get("official_pct")
+    resets_at    = state.get("resets_at")
+    limit        = config.get("limit_h5", DEFAULT_CONFIG["limit_h5"])
+    if new_window or bool(resets_at and now_ts > resets_at):
+        return 0.0, 0, limit, False
+    if official_pct is not None:
+        pct = min(100.0, float(official_pct))
+        return pct, pct, 100, True
+    used = tokens_h5(state)
+    return (min(100.0, used / limit * 100) if limit else 0.0), used, limit, False
+
+def threshold_mark(pct, warn, stop):
+    return " ⛔" if pct >= stop else (" ⚠" if pct >= warn else "")
+
+def text_bar_title(pct, warn, stop):
+    """Used when the ring icon can't be drawn."""
+    filled = round(pct / 100 * 10)
+    return f"▕{'█' * filled}{'░' * (10 - filled)}▏{pct:.0f}%{threshold_mark(pct, warn, stop)}"
+
+def updated_text(state, now_ts):
+    """'Updated … ago' from the newer of the token scan and the official reading."""
+    stamps = []
+    for key in ("last_updated", "updated_at"):
+        try:
+            stamps.append(datetime.fromisoformat(state[key]).timestamp())
+        except Exception:
+            pass  # that source hasn't written yet
+    if not stamps:
+        return None
+    mins = max(0, int((now_ts - max(stamps)) // 60))
+    if mins < 1:
+        return "Updated just now"
+    return f"Updated {mins} min ago" if mins < 60 else f"Updated {mins // 60}h {mins % 60}m ago"
+
+def notify_crossings(last_pct, pct, warn, stop, used, limit):
+    """Sound and notification when usage first crosses a threshold (-1: no reading yet)."""
+    detail = f"Used {used:,} of {limit:,} tokens"
+    if 0 <= last_pct < warn <= pct:
+        subprocess.Popen(["afplay", "/System/Library/Sounds/Glass.aiff"])
+        rumps.notification("⚡ Token Warning", f"Reached {warn}% of 5-hour budget", detail)
+    if 0 <= last_pct < stop <= pct:
+        subprocess.Popen(["afplay", "/System/Library/Sounds/Basso.aiff"])
+        rumps.notification("🛑 Reserve Budget Engaged",
+                           f"Exceeded {stop}% — {100 - stop}% reserve remaining", detail)
 
 # ─── Menu Bar App ────────────────────────────────────────────────────────────
 
@@ -543,35 +605,14 @@ class TrackerApp(rumps.App):
         warn   = config.get("warn_at", 50)
         stop   = config.get("stop_at", 60)
 
-        official_pct = state.get("official_pct")
-        resets_at    = state.get("resets_at")
-        now_ts       = datetime.now(timezone.utc).timestamp()
-
+        resets_at  = state.get("resets_at")
+        now_ts     = datetime.now(timezone.utc).timestamp()
         new_window = (resets_at is not None and
                       self._last_resets_at is not None and
                       resets_at != self._last_resets_at)
         if resets_at is not None:
             self._last_resets_at = resets_at
-
-        reset_expired = bool(resets_at and now_ts > resets_at)
-
-        # Priority: window expiry first, then official Anthropic %, then JSONL fallback.
-        # official_pct == 0.0 is a valid reading (fresh billing window) — not "no data".
-        if reset_expired or new_window:
-            pct          = 0.0
-            total        = config.get("limit_h5", DEFAULT_CONFIG["limit_h5"])
-            used         = 0
-            has_official = False
-        elif official_pct is not None:
-            pct          = min(100.0, float(official_pct))
-            total        = 100
-            used         = pct
-            has_official = True
-        else:
-            total        = config.get("limit_h5", DEFAULT_CONFIG["limit_h5"])
-            used         = (state.get("windows", {}).get("h5") or state.get("tokens_used") or 0)
-            pct          = min(100.0, used / total * 100) if total else 0.0
-            has_official = False
+        pct, used, total, has_official = read_usage(config, state, now_ts, new_window)
 
         self._in_danger = pct >= stop
         if pct != self._last_pct or warn != self._warn or stop != self._stop:
@@ -579,50 +620,20 @@ class TrackerApp(rumps.App):
             if icon_path:
                 self.icon     = icon_path
                 self.template = use_template
-                if pct >= stop:
-                    self.title = f"{pct:.0f}% ⛔"
-                elif pct >= warn:
-                    self.title = f"{pct:.0f}% ⚠"
-                else:
-                    self.title = f"{pct:.0f}%"
+                self.title    = f"{pct:.0f}%{threshold_mark(pct, warn, stop)}"
             else:
-                filled = round(pct / 100 * 10)
-                bar    = "█" * filled + "░" * (10 - filled)
-                suffix = " ⛔" if pct >= stop else (" ⚠" if pct >= warn else "")
-                self.title = f"▕{bar}▏{pct:.0f}%{suffix}"
+                self.title = text_bar_title(pct, warn, stop)
+
         if has_official:
-            tok_used = (state.get("windows", {}).get("h5") or state.get("tokens_used") or 0)
-            self._usage_item.title = f"5h: {pct:.1f}%  ({tok_used:,} tokens)"
+            self._usage_item.title = f"5h: {pct:.1f}%  ({tokens_h5(state):,} tokens)"
         else:
             self._usage_item.title = f"Used: {used:,} / {total:,}  ({pct:.1f}%)"
-        stamps = []
-        for key in ("last_updated", "updated_at"):   # token scan / official-% reading
-            try:
-                stamps.append(datetime.fromisoformat(state[key]).timestamp())
-            except Exception:
-                pass
-        if stamps:
-            mins = max(0, int((now_ts - max(stamps)) // 60))
-            ago  = "just now" if mins < 1 else (f"{mins} min ago" if mins < 60 else f"{mins // 60}h {mins % 60}m ago")
-            self._updated_item.title = f"Updated {ago}"
+        updated = updated_text(state, now_ts)
+        if updated:
+            self._updated_item.title = updated
 
-        actual_used  = state.get("windows", {}).get("h5") or state.get("tokens_used") or 0
-        actual_limit = config.get("limit_h5", DEFAULT_CONFIG["limit_h5"])
-        if 0 <= self._last_pct < warn <= pct:
-            subprocess.Popen(["afplay", "/System/Library/Sounds/Glass.aiff"])
-            rumps.notification(
-                "⚡ Token Warning",
-                f"Reached {warn}% of 5-hour budget",
-                f"Used {actual_used:,} of {actual_limit:,} tokens"
-            )
-        if 0 <= self._last_pct < stop <= pct:
-            subprocess.Popen(["afplay", "/System/Library/Sounds/Basso.aiff"])
-            rumps.notification(
-                "🛑 Reserve Budget Engaged",
-                f"Exceeded {stop}% — {100 - stop}% reserve remaining",
-                f"Used {actual_used:,} of {actual_limit:,} tokens"
-            )
-
+        notify_crossings(self._last_pct, pct, warn, stop, tokens_h5(state),
+                         config.get("limit_h5", DEFAULT_CONFIG["limit_h5"]))
         self._warn     = warn
         self._stop     = stop
         self._last_pct = pct

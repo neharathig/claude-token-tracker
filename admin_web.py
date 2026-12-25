@@ -8,6 +8,7 @@ MAX_NAME_LENGTH = 40
 MIN_PASSWORD    = 8
 MARGIN_RANGE    = (1.0, 30.0)  # warning margin, in percentage points
 LOGIN_DELAY     = 1            # seconds, slows password guessing
+DEFAULT_MARGIN  = 5
 _sessions = {}  # token -> expiry
 _HTML = os.path.join(core.BASE_DIR, "admin_card.html")
 _MARKER = "<!-- Admin -->"
@@ -130,6 +131,65 @@ def _clean(devices):
     return out
 
 
+def _info(data, policy, is_admin, body, session):
+    if _sessions.get(session, 0) > time.time() and is_admin:
+        return 200, {"mode": "admin", **_view(data)}
+    return 200, {"mode": "login" if policy.get("admin") else "setup"}
+
+
+def _setup(data, policy, is_admin, body, session):
+    """Create the admin account; this Mac becomes the first admin."""
+    if policy.get("admin"):
+        return 409, {"error": "An admin already exists. Sign in instead."}
+    admin_id, password = str(body.get("id", "")).strip(), str(body.get("password", ""))
+    if not admin_id or len(password) < MIN_PASSWORD:
+        return 400, {"error": "Enter an ID and a password of at least %d characters." % MIN_PASSWORD}
+    salt = secrets.token_hex(16)
+    rules = _default_rules(core.HOST, "Darwin")
+    rules["admin"] = True
+    core.save_policy(data.get("gist_id"), {
+        "admin": {"id": admin_id, "salt": salt, "hash": core.hash_password(password, salt)},
+        "margin": DEFAULT_MARGIN, "devices": {core.HOST: rules}})
+    return 200, {"token": _new_session()}
+
+
+def _login(data, policy, is_admin, body, session):
+    if not core.check_login(policy, str(body.get("id", "")), str(body.get("password", ""))):
+        time.sleep(LOGIN_DELAY)
+        return 401, {"error": "Wrong ID or password."}
+    if not is_admin:
+        return 403, {"error": "This Mac is not an admin. Add it from an existing admin Mac."}
+    return 200, {"token": _new_session()}
+
+
+def _save(data, policy, is_admin, body, session):
+    devices = _clean(body["devices"])
+    if has_duplicates(d["name"] for d in devices.values()):
+        return 409, {"error": NAME_TAKEN}
+    if not any(d["admin"] for d in devices.values()):
+        return 400, {"error": "At least one Mac must stay admin."}
+    low, high = MARGIN_RANGE
+    policy["devices"] = devices
+    policy["margin"] = max(low, min(high, float(body["margin"])))
+    core.save_policy(data["gist_id"], policy)
+    return 200, {"ok": True}
+
+
+def _logout(data, policy, is_admin, body, session):
+    _sessions.pop(session, None)
+    return 200, {"ok": True}
+
+
+# (method, path): (handler, needs a signed-in admin)
+ROUTES = {
+    ("GET",  "/admin/info"):   (_info,   False),
+    ("POST", "/admin/setup"):  (_setup,  False),
+    ("POST", "/admin/login"):  (_login,  False),
+    ("POST", "/admin/save"):   (_save,   True),
+    ("POST", "/admin/logout"): (_logout, True),
+}
+
+
 def route(method, path, body, session):
     if not core.token():
         return 409, {"error": "Turn on Multi-Device Sync and save a GitHub token first."}
@@ -137,51 +197,11 @@ def route(method, path, body, session):
     if not data.get("online"):
         return 503, {"error": "GitHub is unreachable, so admin settings can't be loaded."}
     policy = data.get("policy") or {}
-    mine = (policy.get("devices") or {}).get(core.HOST, {})
+    is_admin = bool((policy.get("devices") or {}).get(core.HOST, {}).get("admin"))
 
-    if method == "GET" and path == "/admin/info":
-        if _sessions.get(session, 0) > time.time() and mine.get("admin"):
-            return 200, {"mode": "admin", **_view(data)}
-        return 200, {"mode": "login" if policy.get("admin") else "setup"}
-
-    if method == "POST" and path == "/admin/setup":
-        if policy.get("admin"):
-            return 409, {"error": "An admin already exists. Sign in instead."}
-        admin_id, password = str(body.get("id", "")).strip(), str(body.get("password", ""))
-        if not admin_id or len(password) < MIN_PASSWORD:
-            return 400, {"error": "Enter an ID and a password of at least %d characters." % MIN_PASSWORD}
-        salt = secrets.token_hex(16)
-        rules = _default_rules(core.HOST, "Darwin")
-        rules["admin"] = True
-        core.save_policy(data.get("gist_id"), {
-            "admin": {"id": admin_id, "salt": salt, "hash": core.hash_password(password, salt)},
-            "margin": 5, "devices": {core.HOST: rules}})
-        return 200, {"token": _new_session()}
-
-    if method == "POST" and path == "/admin/login":
-        if not core.check_login(policy, str(body.get("id", "")), str(body.get("password", ""))):
-            time.sleep(LOGIN_DELAY)
-            return 401, {"error": "Wrong ID or password."}
-        if not mine.get("admin"):
-            return 403, {"error": "This Mac is not an admin. Add it from an existing admin Mac."}
-        return 200, {"token": _new_session()}
-
-    if _sessions.get(session, 0) <= time.time() or not mine.get("admin"):
+    handler, signed_in_only = ROUTES.get((method, path), (None, True))
+    if signed_in_only and (_sessions.get(session, 0) <= time.time() or not is_admin):
         return 401, {"error": "Sign in again."}
-
-    if method == "POST" and path == "/admin/save":
-        devices = _clean(body["devices"])
-        if has_duplicates(d["name"] for d in devices.values()):
-            return 409, {"error": NAME_TAKEN}
-        if not any(d["admin"] for d in devices.values()):
-            return 400, {"error": "At least one Mac must stay admin."}
-        policy["devices"] = devices
-        policy["margin"] = max(MARGIN_RANGE[0], min(MARGIN_RANGE[1], float(body["margin"])))
-        core.save_policy(data["gist_id"], policy)
-        return 200, {"ok": True}
-
-    if method == "POST" and path == "/admin/logout":
-        _sessions.pop(session, None)
-        return 200, {"ok": True}
-
-    return 404, {"error": "Not found"}
+    if not handler:
+        return 404, {"error": "Not found"}
+    return handler(data, policy, is_admin, body, session)
