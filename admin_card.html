@@ -1,0 +1,86 @@
+  <!-- Admin card -->
+  <style>
+  .adm-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:10px;font-size:.8rem;color:#c9d1d9}
+  .adm-row input:not([type=checkbox]),.adm-in{padding:6px 10px;background:#0d1117;border:1px solid #30363d;border-radius:6px;color:#fff;font-size:.85rem}
+  .adm-dev{border-top:1px solid #21262d;margin-top:16px;padding-top:6px}
+  .adm-btn{padding:6px 14px;background:transparent;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;font-size:.8rem;cursor:pointer}
+  .adm-btn.go{background:#238636;border-color:#238636;color:#fff;font-weight:600}
+  </style>
+  <div class="card" style="border-color:#1f6feb">
+    <div class="section-title">🔐 Admin: Device Limits</div>
+    <div id="adm-body" class="field-desc">Loading…</div>
+    <div id="adm-msg" class="adm-row" role="status"></div>
+  </div>
+  <script>
+  (()=>{
+    const body=document.getElementById('adm-body'), msg=document.getElementById('adm-msg');
+    let data=null;
+    const el=(tag,props={},...kids)=>{const n=Object.assign(document.createElement(tag),props);n.append(...kids);return n;};
+    const row=(...kids)=>el('div',{className:'adm-row'},...kids);
+    const say=(t,bad)=>{msg.textContent=t;msg.style.color=bad?'#f85149':'#3fb950';};
+    const button=(text,fn,go)=>el('button',{type:'button',className:'adm-btn'+(go?' go':''),textContent:text,onclick:fn});
+    async function call(path,payload){
+      const r=await fetch('/admin/'+path,{method:payload?'POST':'GET',
+        headers:{'Content-Type':'application/json','X-Admin-Token':sessionStorage.getItem('adm')||''},
+        body:payload?JSON.stringify(payload):undefined});
+      const j=await r.json();
+      if(!r.ok) throw new Error(j.error||'Request failed');
+      return j;
+    }
+    async function load(){
+      try{
+        const j=await call('info');
+        if(j.mode==='admin'){data=j;draw();} else form(j.mode);
+      }catch(e){body.replaceChildren(row(button('Retry',load)));say(e.message,true);}
+    }
+    function form(mode){
+      const id=el('input',{placeholder:'Admin ID',className:'adm-in',autocomplete:'username'});
+      const pw=el('input',{type:'password',placeholder:mode==='setup'?'New password (8+ characters)':'Password',className:'adm-in'});
+      const submit=async()=>{
+        try{
+          say('Please wait…');
+          const j=await call(mode,{id:id.value,password:pw.value});
+          sessionStorage.setItem('adm',j.token);say('');load();
+        }catch(e){say(e.message,true);}
+      };
+      pw.onkeydown=e=>{if(e.key==='Enter')submit();};
+      body.replaceChildren(el('div',{textContent:mode==='setup'?'Create the admin account. This Mac becomes the first admin.':'Sign in to manage device limits.'}),
+        row(id,pw,button(mode==='setup'?'Create admin':'Sign in',submit,true)));
+    }
+    function usage(d,w){
+      const rule=d[w], used=d.used[w];
+      if(!data.readings[w]) return ['No current reading','#8b949e'];
+      const text='used about '+used+'% of account';
+      if(!rule.on) return [text,'#8b949e'];
+      if(used>=rule.limit) return ['Blocked · '+text,'#f85149'];
+      if(used>=rule.limit-data.margin) return ['Warning · '+text,'#d29922'];
+      return ['OK · '+text,'#3fb950'];
+    }
+    function draw(){
+      const margin=el('input',{type:'number',min:1,max:30,value:data.margin,style:'width:70px',onchange:e=>{data.margin=Number(e.target.value)||5;draw();}});
+      const out=[row('Warn',margin,'percentage points before a device’s limit')];
+      for(const d of data.devices){
+        const name=el('input',{value:d.name,ariaLabel:'Device name',oninput:e=>d.name=e.target.value});
+        const head=row(name,el('span',{className:'field-desc',textContent:(d.os==='Darwin'?'Mac':d.os||'Unknown OS')+' · '+d.host+(d.reporting?'':' · not reporting yet')}));
+        if(d.os==='Darwin') head.append(el('label',{},el('input',{type:'checkbox',checked:d.admin,onchange:e=>d.admin=e.target.checked}),' Admin'));
+        const box=el('div',{className:'adm-dev'},head);
+        for(const [w,label] of [['h5','5 hour'],['d7','Weekly']]){
+          const [text,color]=usage(d,w);
+          box.append(row(
+            el('label',{style:'width:90px'},el('input',{type:'checkbox',checked:d[w].on,onchange:e=>{d[w].on=e.target.checked;draw();}}),' '+label),
+            el('label',{},'Limit ',el('input',{type:'number',min:0,max:100,value:d[w].limit,style:'width:70px',onchange:e=>{d[w].limit=Number(e.target.value)||0;draw();}}),' %'),
+            el('span',{textContent:text,style:'color:'+color})));
+        }
+        out.push(box);
+      }
+      const total=w=>data.devices.reduce((n,d)=>n+(d[w].on?d[w].limit:0),0);
+      out.push(el('div',{className:'adm-dev field-desc',textContent:'Limits are shares of the whole account. They add up to '+total('h5')+'% (5 hour) and '+total('d7')+'% (weekly).'}));
+      out.push(row(
+        button('Save limits',async()=>{try{await call('save',{margin:data.margin,devices:data.devices});say('Saved. Devices pick this up on their next prompt.');}catch(e){say(e.message,true);}},true),
+        button('Refresh',()=>{say('');load();}),
+        button('Lock',async()=>{try{await call('logout',{});}finally{sessionStorage.removeItem('adm');say('');load();}})));
+      body.replaceChildren(...out);
+    }
+    load();
+  })();
+  </script>

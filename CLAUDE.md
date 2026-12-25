@@ -71,3 +71,9 @@ app.py  ──► merges both files ──► menu bar + dashboard (http://local
 | `config.json` | dashboard / `statusline_hook.py` | User thresholds and token limits (auto-updated) |
 | `hook_debug.log` | `hook.py` | Debug log, auto-truncated at 500 KB |
 | `_icon_a.png` / `_icon_b.png` | `app.py` | Ping-pong icon slots for atomic menu bar updates |
+
+## Tests
+
+```bash
+.venv/bin/python3 -m unittest discover -s tests -t .
+```

@@ -1,0 +1,143 @@
+"""Per-device limits: usage split, admin routes and the blocking hook."""
+import time, unittest
+from unittest import mock
+
+from tests.support import (FakeGist, TempCase, admin_core as core, admin_web,
+                           install_limits, limit_hook)
+
+
+def report(tokens, pct=40, resets_in=3600):
+    return {"tokens": {"h5": tokens},
+            "readings": {"h5": {"pct": pct, "resets_at": time.time() + resets_in}}}
+
+
+class Split(TempCase):
+    def test_account_percentage_is_shared_by_tokens(self):
+        usage = core.device_usage({"a": report(100), "b": report(300)}, time.time())
+        self.assertEqual((usage["a"]["h5"], usage["b"]["h5"]), (10, 30))
+
+    def test_expired_window_counts_as_zero(self):
+        usage = core.device_usage({"a": report(100, resets_in=-10)}, time.time())
+        self.assertEqual(usage["a"]["h5"], 0)
+
+    def test_status_boundaries(self):
+        rule = {"on": True, "limit": 30}
+        for used, expected in [(24.9, "ok"), (25, "warning"), (29.9, "warning"), (30, "blocked")]:
+            self.assertEqual(core.status(used, rule, 5), expected, used)
+        self.assertEqual(core.status(99, {"on": False, "limit": 30}, 5), "off")
+
+
+class Base(TempCase):
+    def setUp(self):
+        super().setUp()
+        self.gist = FakeGist()
+        patcher = mock.patch.object(core, "api", self.gist)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        now = time.time()
+        self.write(self.config, {"github_pat": "fake", "multi_user": True})
+        self.write(self.rate, {"official_pct": 40, "resets_at": now + 3600,
+                               "seven_day_pct": 50, "seven_day_resets_at": now + 86400})
+        self.log_usage((5, 300))
+
+
+class Admin(Base):
+    def setUp(self):
+        super().setUp()
+        mac = mock.patch.object(core, "IS_MAC", True)
+        mac.start()
+        self.addCleanup(mac.stop)
+
+    def create(self):
+        code, out = admin_web.route("POST", "/admin/setup",
+                                    {"id": "boss", "password": "test-pass-1"}, "")
+        self.assertEqual(code, 200)
+        return out["token"]
+
+    def test_setup_once_with_strong_enough_password(self):
+        self.assertEqual(admin_web.route("GET", "/admin/info", {}, "")[1]["mode"], "setup")
+        self.assertEqual(admin_web.route("POST", "/admin/setup",
+                                         {"id": "a", "password": "short"}, "")[0], 400)
+        self.create()
+        self.assertNotIn("test-pass-1", str(self.gist.files))
+        self.assertEqual(admin_web.route("POST", "/admin/setup",
+                                         {"id": "b", "password": "test-pass-2"}, "")[0], 409)
+
+    def test_login_session_and_save(self):
+        token = self.create()
+        with mock.patch.object(admin_web.time, "sleep"):
+            self.assertEqual(admin_web.route("POST", "/admin/login",
+                                             {"id": "boss", "password": "wrong"}, "")[0], 401)
+        view = admin_web.route("GET", "/admin/info", {}, token)[1]
+        self.assertEqual(view["devices"][0]["used"], {"h5": 40.0, "d7": 50.0})
+        save = {"devices": view["devices"], "margin": 5}
+        self.assertEqual(admin_web.route("POST", "/admin/save", save, "bad")[0], 401)
+        view["devices"][0]["name"] = "Shanku"
+        self.assertEqual(admin_web.route("POST", "/admin/save", save, token)[0], 200)
+        self.assertIn("Shanku", self.gist.files[core.POLICY_FILE]["content"])
+        view["devices"][0]["admin"] = False  # last admin can't be removed
+        self.assertEqual(admin_web.route("POST", "/admin/save", save, token)[0], 400)
+        admin_web.route("POST", "/admin/logout", {}, token)
+        self.assertEqual(admin_web.route("GET", "/admin/info", {}, token)[1]["mode"], "login")
+
+    def test_only_macs_can_be_admin(self):
+        rules = {"h5": {"on": True, "limit": 500}, "d7": {"on": False, "limit": -1}}
+        out = admin_web._clean([{"host": "w", "name": "", "os": "Windows",
+                                 "admin": True, **rules}])["w"]
+        self.assertEqual((out["admin"], out["name"], out["h5"]["limit"], out["d7"]["limit"]),
+                         (False, "w", 100, 0))
+
+
+class Hook(Base):
+    def prompt(self, limit, on=True, text="hi", event="UserPromptSubmit"):
+        core.save_policy("g1", {"margin": 5, "devices": {core.HOST: {
+            "h5": {"on": on, "limit": limit}, "d7": {"on": False, "limit": 30}}}})
+        return self.run_main(limit_hook, {"hook_event_name": event, "prompt": text})
+
+    def test_allows_warns_and_blocks(self):
+        code, out, err = self.prompt(60)
+        self.assertEqual((code, out, err), (0, "", ""))
+        code, out, _ = self.prompt(44)
+        self.assertEqual(code, 0)
+        self.assertIn("Token warning", out)
+        code, _, err = self.prompt(40)
+        self.assertEqual(code, 2)
+        self.assertIn("Blocked", err)
+
+    def test_slash_commands_stop_events_and_disabled_limits_pass(self):
+        self.assertEqual(self.prompt(0, text="/usage")[0], 0)
+        self.assertEqual(self.prompt(0, event="Stop")[0], 0)
+        self.assertEqual(self.prompt(0, on=False)[0], 0)
+
+    def test_still_blocks_when_github_is_down(self):
+        self.prompt(10)
+        with mock.patch.object(core, "api", side_effect=OSError):
+            code = self.run_main(limit_hook, {"hook_event_name": "UserPromptSubmit"})[0]
+        self.assertEqual(code, 2)
+
+    def test_without_token_does_nothing(self):
+        self.write(self.config, {})
+        self.assertEqual(self.run_main(limit_hook, {})[0], 0)
+
+
+class Installer(TempCase):
+    def test_adds_once_keeps_existing_and_removes(self):
+        settings = install_limits.SETTINGS
+        self.write(self.config, {"github_pat": "fake"})
+        self.write(settings, {"statusLine": {"command": "mine"}, "hooks": {"Stop": [
+            {"hooks": [{"command": "'py' '/x/hook.py' || true"}]}]}})
+        with mock.patch("sys.argv", ["install_limits.py"]), mock.patch("builtins.print"):
+            install_limits.main()
+            install_limits.main()
+        data = self.read(settings)
+        commands = [h["command"] for e in data["hooks"]["Stop"] for h in e["hooks"]]
+        self.assertEqual(sum("limit_hook.py" in c for c in commands), 1)
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(data["statusLine"], {"command": "mine"})
+        with mock.patch("sys.argv", ["x", "--remove"]), mock.patch("builtins.print"):
+            install_limits.main()
+        self.assertNotIn("limit_hook.py", str(self.read(settings)))
+
+
+if __name__ == "__main__":
+    unittest.main()

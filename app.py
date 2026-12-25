@@ -20,6 +20,8 @@ except Exception:
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timezone
 
+import admin_web
+
 import io as _io
 
 try:
@@ -1264,13 +1266,29 @@ setInterval(refresh, 15000);
 # ─── HTTP Server ─────────────────────────────────────────────────────────────
 
 class Handler(BaseHTTPRequestHandler):
+    def _is_local(self):
+        """Only the dashboard itself may call the API: /api/config includes the GitHub
+        token. Rejects other websites (Origin) and DNS rebinding (Host)."""
+        port   = self.server.server_address[1]
+        hosts  = {f"localhost:{port}", f"127.0.0.1:{port}"}
+        origin = self.headers.get("Origin")
+        if self.headers.get("Host") in hosts and (
+                origin is None or origin in {f"http://{h}" for h in hosts}):
+            return True
+        self.send_response(403); self.end_headers()
+        return False
+
     def do_GET(self):
+        if not self._is_local():
+            return
+        if admin_web.handle(self):
+            return
         if self.path == "/":
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(SETTINGS_HTML.encode())
+            self.wfile.write(admin_web.inject(SETTINGS_HTML).encode())
             return
         elif self.path == "/api/state":
             state  = load_state()
@@ -1284,6 +1302,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers()
 
     def do_POST(self):
+        if not self._is_local():
+            return
+        if admin_web.handle(self):
+            return
         if self.path == "/api/config":
             length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(length)
@@ -1330,17 +1352,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_response(404); self.end_headers()
 
-    def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
-
     def _respond(self, code, ctype, body):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
 

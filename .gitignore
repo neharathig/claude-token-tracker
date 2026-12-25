@@ -26,3 +26,6 @@ __pycache__/
 
 # macOS
 .DS_Store
+
+# Per-device limits cache (holds the admin password hash)
+limits_cache.json
