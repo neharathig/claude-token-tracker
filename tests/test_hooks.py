@@ -42,6 +42,19 @@ class TokenCounting(TempCase):
         self.assertEqual(sum(state["daily_buckets"].values()), 500)
 
 
+@unittest.skipUnless(hasattr(time, "tzset"), "can't set the time zone here")
+class LocalDays(TempCase):
+    def test_late_night_work_counts_on_the_local_day(self):
+        with mock.patch.dict(os.environ, {"TZ": "Asia/Kolkata"}):
+            time.tzset()
+            self.addCleanup(time.tzset)
+            two_am = datetime.fromtimestamp(time.time() - 86400).replace(hour=2, minute=0)
+            self.log_usage((time.time() - two_am.timestamp(), 500))
+            self.run_main(hook, {"session_id": "s"})
+            buckets = self.read(self.state)["daily_buckets"]
+        self.assertEqual(buckets[two_am.strftime("%Y-%m-%d")], 500)
+
+
 class StatusLine(TempCase):
     def feed(self, pct, resets_at, week=None):
         limits = {"five_hour": {"used_percentage": pct, "resets_at": resets_at}}

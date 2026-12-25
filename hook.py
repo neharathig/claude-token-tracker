@@ -313,12 +313,14 @@ def main():
         pct_h5 = windows['h5'] / limit_h5 * 100 if limit_h5 else 0
         log(f"5h={windows['h5']:,}  limit={limit_h5:,}  pct={pct_h5:.1f}%  24h={windows['h24']:,}")
 
+        # Days are this computer's local days, matching what the dashboard calls "Today".
         daily = {}
+        today = now.astimezone()
         for i in range(7):
-            day = (now - timedelta(days=6-i)).strftime("%Y-%m-%d")
+            day = (today - timedelta(days=6-i)).strftime("%Y-%m-%d")
             daily[day] = 0
         for ts, tok in all_rows:
-            day = ts.strftime("%Y-%m-%d")
+            day = ts.astimezone().strftime("%Y-%m-%d")
             if day in daily:
                 daily[day] += tok
 
