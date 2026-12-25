@@ -16,7 +16,6 @@ CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 RATE_FILE   = os.path.join(BASE_DIR, "rate_state.json")
 CACHE_FILE  = os.path.join(BASE_DIR, "limits_cache.json")
 
-HOST        = socket.gethostname()
 IS_MAC      = platform.system() == "Darwin"
 POLICY_FILE = "claude_tracker_policy.json"
 USAGE_PRE   = "claude_tracker_usage_"
@@ -24,6 +23,31 @@ WINDOWS     = {"h5": 5 * 3600, "d7": 7 * 86400}
 RATE_KEYS   = {"h5": ("official_pct", "resets_at"),
                "d7": ("seven_day_pct", "seven_day_resets_at")}
 SAME_RESET  = 120  # seconds of tolerance when matching windows
+ID_FILE     = os.path.join(BASE_DIR, "device_id")
+
+
+def device_id(path):
+    """
+    This device's key in limits and reports. Saved on first use (as the computer name
+    then), so renaming the computer later doesn't detach it from its limit.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            saved = f.read().strip()
+        if saved:
+            return saved
+    except OSError:
+        pass
+    name = socket.gethostname()
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(name)
+    except OSError:
+        pass
+    return name
+
+
+HOST = device_id(ID_FILE)
 
 
 def read_json(path):
@@ -160,7 +184,8 @@ def local_tokens(readings):
 
 def make_report(reports, now):
     readings = current_readings(reports, now)
-    return {"host": HOST, "os": platform.system(), "updated_at": now,
+    return {"host": HOST, "hostname": socket.gethostname(),
+            "os": platform.system(), "updated_at": now,
             "readings": readings, "tokens": local_tokens(readings)}
 
 

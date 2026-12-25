@@ -104,6 +104,11 @@ class Server(TempCase):
     def test_invalid_thresholds_rejected(self):
         self.assertEqual(self.call("/api/config", {"warn_at": 70, "stop_at": 60})[0], 400)
 
+    def test_duplicate_device_labels_are_not_saved(self):
+        body = {"warn_at": 40, "stop_at": 70, "devices": {"a": "Neha", "b": "neha "}}
+        self.assertEqual(self.call("/api/config", body)[0], 409)
+        self.assertFalse(os.path.exists(self.config))
+
     def test_other_websites_are_refused(self):
         self.write(self.config, {"github_pat": "secret"})
         for headers in ({"Origin": "https://evil.example"}, {"Origin": "null"},

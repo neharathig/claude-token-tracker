@@ -892,6 +892,9 @@ async function doSave(){
       _limDirty=false;
       setTimeout(()=>{btn.className='btn-save';btn.textContent='Save Settings';btn.disabled=false;msg.textContent='';},2500);
       refresh();
+    } else {
+      msg.textContent = r.status===409 ? (await r.json()).error : 'Error saving';
+      btn.disabled=false; btn.textContent='Save Settings';
     }
   }catch(e){ msg.textContent='Error saving'; btn.disabled=false; btn.textContent='Save Settings'; }
 }
@@ -1317,6 +1320,11 @@ class Handler(BaseHTTPRequestHandler):
                 stop = int(data["stop_at"])
                 if not (0 < warn < stop <= 100):
                     self.send_response(400); self.end_headers(); return
+                # Graphs group usage by label, so two devices can't share one.
+                if admin_web.has_duplicates(dict(data.get("devices", {})).values()):
+                    self._respond(409, "application/json",
+                                  json.dumps({"error": admin_web.NAME_TAKEN}).encode())
+                    return
 
                 # Preserve fields managed by hook.py (gists dict)
                 existing = load_config()

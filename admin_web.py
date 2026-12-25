@@ -9,6 +9,15 @@ _HTML = os.path.join(core.BASE_DIR, "admin_card.html")
 _MARKER = "<!-- Settings card -->"
 
 
+NAME_TAKEN = "This name is already taken. Try another name."
+
+
+def has_duplicates(names):
+    """Ignores case and surrounding spaces."""
+    keys = [n.strip().casefold() for n in names]
+    return len(keys) != len(set(keys))
+
+
 def inject(page):
     """Add the admin card above the settings card. On any problem, serve the page unchanged."""
     try:
@@ -82,6 +91,10 @@ def _known_devices(data):
                 found.setdefault(h, "")
         except Exception:
             pass
+    # A renamed computer shows up in multi-device sync under its new name: same device.
+    for device, report in data.get("reports", {}).items():
+        if report.get("hostname") not in (None, device):
+            found.pop(report["hostname"], None)
     return found
 
 
@@ -154,6 +167,8 @@ def route(method, path, body, session):
 
     if method == "POST" and path == "/admin/save":
         devices = _clean(body["devices"])
+        if has_duplicates(d["name"] for d in devices.values()):
+            return 409, {"error": NAME_TAKEN}
         if not any(d["admin"] for d in devices.values()):
             return 400, {"error": "At least one Mac must stay admin."}
         policy["devices"] = devices

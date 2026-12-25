@@ -27,6 +27,15 @@ class Split(TempCase):
         self.assertEqual(core.status(99, {"on": False, "limit": 30}, 5), "off")
 
 
+class DeviceId(TempCase):
+    def test_survives_a_computer_rename(self):
+        path = self.dir + "/device_id"
+        with mock.patch.object(core.socket, "gethostname", return_value="old-name"):
+            self.assertEqual(core.device_id(path), "old-name")
+        with mock.patch.object(core.socket, "gethostname", return_value="new-name"):
+            self.assertEqual(core.device_id(path), "old-name")
+
+
 class Base(TempCase):
     def setUp(self):
         super().setUp()
@@ -79,6 +88,19 @@ class Admin(Base):
         self.assertEqual(admin_web.route("POST", "/admin/save", save, token)[0], 400)
         admin_web.route("POST", "/admin/logout", {}, token)
         self.assertEqual(admin_web.route("GET", "/admin/info", {}, token)[1]["mode"], "login")
+
+    def test_duplicate_names_are_refused(self):
+        token = self.create()
+        device = admin_web.route("GET", "/admin/info", {}, token)[1]["devices"][0]
+        twin = {**device, "host": "other", "name": f" {device['name'].upper()} "}
+        code, out = admin_web.route("POST", "/admin/save",
+                                    {"devices": [device, twin], "margin": 5}, token)
+        self.assertEqual((code, out["error"]), (409, admin_web.NAME_TAKEN))
+
+    def test_renamed_computer_is_not_listed_twice(self):
+        self.write(self.config, {"github_pat": "fake", "gists": {"new-name": "x"}})
+        data = {"reports": {core.HOST: {"hostname": "new-name"}}}
+        self.assertNotIn("new-name", admin_web._known_devices(data))
 
     def test_only_macs_can_be_admin(self):
         rules = {"h5": {"on": True, "limit": 500}, "d7": {"on": False, "limit": -1}}
