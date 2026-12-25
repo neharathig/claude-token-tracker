@@ -4,6 +4,7 @@ from unittest import mock
 
 from tests.support import (FakeGitHub, TempCase, admin_core as core, admin_web,
                            install_limits, limit_hook)
+from limits import Device, Limit
 
 
 def report(tokens, pct=40, resets_in=3600):
@@ -21,10 +22,15 @@ class Split(TempCase):
         self.assertEqual(usage["a"]["h5"], 0)
 
     def test_status_boundaries(self):
-        rule = {"on": True, "limit": 30}
+        limit = Limit(True, 30)
         for used, expected in [(24.9, "ok"), (25, "warning"), (29.9, "warning"), (30, "blocked")]:
-            self.assertEqual(core.status(used, rule, 5), expected, used)
-        self.assertEqual(core.status(99, {"on": False, "limit": 30}, 5), "off")
+            self.assertEqual(limit.status(used, 5), expected, used)
+        self.assertEqual(Limit(False, 30).status(99, 5), "off")
+
+    def test_device_survives_a_round_trip_to_storage(self):
+        stored = {"name": "Neha", "os": "Darwin", "admin": True,
+                  "h5": {"on": True, "limit": 40.0}, "d7": {"on": False, "limit": 30}}
+        self.assertEqual(Device.from_dict(stored).to_dict(), stored)
 
 
 class DeviceId(TempCase):
@@ -105,9 +111,9 @@ class Admin(Base):
 
     def test_only_macs_can_be_admin(self):
         rules = {"h5": {"on": True, "limit": 500}, "d7": {"on": False, "limit": -1}}
-        out = admin_web._clean([{"host": "w", "name": "", "os": "Windows",
-                                 "admin": True, **rules}])["w"]
-        self.assertEqual((out["admin"], out["name"], out["h5"]["limit"], out["d7"]["limit"]),
+        out = admin_web._from_form({"host": "w", "name": "", "os": "Windows",
+                                    "admin": True, **rules})[1]
+        self.assertEqual((out.admin, out.name, out.limits["h5"].percent, out.limits["d7"].percent),
                          (False, "w", 100, 0))
 
 

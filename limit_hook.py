@@ -6,8 +6,8 @@ Stop (reports usage). Any failure lets the prompt through.
 import json, sys, time
 
 import admin_core as core
+from limits import DEFAULT_MARGIN, WINDOWS, Device
 
-NAMES = {"h5": "5-hour", "d7": "weekly"}
 # Built-in commands that stay usable while blocked. Custom commands send work to Claude.
 ALWAYS_ALLOWED = {"/usage", "/status", "/help", "/clear", "/exit", "/quit", "/login", "/logout"}
 
@@ -17,13 +17,14 @@ def evaluate(policy, reports, now):
     rules = (policy.get("devices") or {}).get(core.HOST)
     if not rules:
         return [], []
-    used = core.device_usage(reports, now).get(core.HOST, {})
-    margin = policy.get("margin", 5)
+    device = Device.from_dict(rules)
+    usage  = core.device_usage(reports, now).get(core.HOST, {})
+    margin = policy.get("margin", DEFAULT_MARGIN)
     blocked, warnings = [], []
-    for w, label in NAMES.items():
-        rule = rules.get(w) or {}
-        state = core.status(used.get(w, 0), rule, margin)
-        text = f"{label} usage on this device is about {used.get(w, 0):.1f}% (limit {rule.get('limit')}%)"
+    for window in WINDOWS:
+        limit, used = device.limits[window.key], usage.get(window.key, 0)
+        state = limit.status(used, margin)
+        text = f"{window.label} usage on this device is about {used:.1f}% (limit {limit.percent}%)"
         if state == "blocked":
             blocked.append(text)
         elif state == "warning":

@@ -52,6 +52,7 @@ app.py  ──► merges both files ──► menu bar + dashboard (http://local
 | `dashboard_server.py` | the web server; the page itself is `dashboard.html`, read once at startup |
 | `remote_devices.py` | other devices' usage, fetched from their gists |
 | `ring_icon.py` | the menu bar ring |
+| `limits.py` | `Window`, `Limit` and `Device` |
 | `gist_client.py` | the only code that talks to GitHub |
 
 **`hook.py`** — Runs on every Claude Stop event (registered via `~/.claude/settings.json`). Walks all JSONL files under `~/.claude/projects/`, counts `input_tokens + cache_creation_input_tokens + output_tokens` per assistant message, deduplicates within the same second, and buckets into 5h/24h/7d/30d rolling windows. Uses an mtime cache inside `state.json` to skip unchanged files. Writes atomically via `tempfile` + `os.replace`. Never reads or writes `rate_state.json`.

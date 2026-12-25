@@ -11,6 +11,7 @@ from datetime import datetime
 
 import hook  # reuses parse_file and log; hook.main() is not run
 from gist_client import GistClient
+from limits import WINDOWS
 
 BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -20,9 +21,6 @@ CACHE_FILE  = os.path.join(BASE_DIR, "limits_cache.json")
 IS_MAC      = platform.system() == "Darwin"
 POLICY_FILE = "claude_tracker_policy.json"
 USAGE_PRE   = "claude_tracker_usage_"
-WINDOWS     = {"h5": 5 * 3600, "d7": 7 * 86400}
-RATE_KEYS   = {"h5": ("official_pct", "resets_at"),
-               "d7": ("seven_day_pct", "seven_day_resets_at")}
 SAME_RESET  = 120  # seconds of tolerance when matching windows
 API_TIMEOUT    = 6        # seconds; short, because a prompt waits on it
 HASH_ROUNDS    = 600_000  # PBKDF2; changing this invalidates the saved password
@@ -133,9 +131,10 @@ def current_readings(reports, now):
     """Newest official account-wide % per window, from this device and all reports."""
     rate = read_json(RATE_FILE)
     out = {}
-    for w, (pct_key, reset_key) in RATE_KEYS.items():
+    for window in WINDOWS:
+        w    = window.key
         seen = [r.get("readings", {}).get(w) for r in reports.values()]
-        seen.append({"pct": rate.get(pct_key), "resets_at": rate.get(reset_key)})
+        seen.append({"pct": rate.get(window.pct_field), "resets_at": rate.get(window.reset_field)})
         live = [s for s in seen if s and s.get("pct") is not None
                 and (s.get("resets_at") or 0) > now]
         if not live:
@@ -148,7 +147,7 @@ def current_readings(reports, now):
 
 def local_tokens(readings):
     """This device's tokens since the start of each current window."""
-    starts = {w: r["resets_at"] - WINDOWS[w] for w, r in readings.items()}
+    starts = {w.key: readings[w.key]["resets_at"] - w.seconds for w in WINDOWS if w.key in readings}
     totals = {w: 0 for w in starts}
     if not starts:
         return totals
@@ -194,7 +193,7 @@ def device_usage(reports, now):
     split between devices in proportion to the tokens each one reported.
     """
     readings = current_readings(reports, now)
-    out = {h: {w: 0.0 for w in WINDOWS} for h in reports}
+    out = {h: {w.key: 0.0 for w in WINDOWS} for h in reports}
     for w, reading in readings.items():
         tokens = {
             h: r.get("tokens", {}).get(w, 0) for h, r in reports.items()
@@ -204,16 +203,6 @@ def device_usage(reports, now):
         for h, t in tokens.items():
             out[h][w] = reading["pct"] * t / total if total else 0.0
     return out
-
-
-def status(used, rule, margin):
-    if not rule.get("on"):
-        return "off"
-    if used >= rule["limit"]:
-        return "blocked"
-    if used >= rule["limit"] - margin:
-        return "warning"
-    return "ok"
 
 
 # ─── Admin password ─────────────────────────────────────────────────────────

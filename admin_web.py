@@ -2,13 +2,13 @@
 import json, os, secrets, time
 
 import admin_core as core
+from limits import DEFAULT_MARGIN, WINDOWS, Device, Limit
 
 SESSION_SECONDS = 30 * 60
 MAX_NAME_LENGTH = 40
 MIN_PASSWORD    = 8
 MARGIN_RANGE    = (1.0, 30.0)  # warning margin, in percentage points
 LOGIN_DELAY     = 1            # seconds, slows password guessing
-DEFAULT_MARGIN  = 5
 _sessions = {}  # token -> expiry
 _HTML = os.path.join(core.BASE_DIR, "admin_card.html")
 _MARKER = "<!-- Admin -->"
@@ -74,10 +74,10 @@ def _new_session():
     return token
 
 
-def _default_rules(host, os_name):
+def _new_device(host, os_name):
+    """A device nobody has configured yet: listed, with both limits off."""
     labels = core.read_json(core.CONFIG_FILE).get("devices", {})
-    return {"name": labels.get(host, host), "os": os_name, "admin": False,
-            "h5": {"on": False, "limit": 30}, "d7": {"on": False, "limit": 30}}
+    return Device(labels.get(host, host), os_name)
 
 
 def _known_devices(data):
@@ -109,26 +109,25 @@ def _view(data):
     usage = core.device_usage(data["reports"], now)
     devices = []
     for host, os_name in sorted(_known_devices(data).items()):
-        rules = policy["devices"].get(host) or _default_rules(host, os_name)
+        stored = policy["devices"].get(host)
+        device = Device.from_dict(stored) if stored else _new_device(host, os_name)
         # A device that has reported knows its own OS; .local hostnames are Macs.
-        os_name = os_name or rules.get("os") or ("Darwin" if host.endswith(".local") else "")
-        devices.append({**rules, "host": host, "os": os_name,
-                        "used": {w: round(usage.get(host, {}).get(w, 0), 1) for w in core.WINDOWS},
+        device.os = os_name or device.os or ("Darwin" if host.endswith(".local") else "")
+        devices.append({**device.to_dict(), "host": host,
+                        "used": {w.key: round(usage.get(host, {}).get(w.key, 0), 1) for w in WINDOWS},
                         "reporting": host in data["reports"]})
-    return {"margin": policy.get("margin", 5), "devices": devices,
+    return {"margin": policy.get("margin", DEFAULT_MARGIN), "devices": devices,
             "readings": core.current_readings(data["reports"], now)}
 
 
-def _clean(devices):
-    out = {}
-    for d in devices:
-        rules = {"name": str(d["name"]).strip()[:MAX_NAME_LENGTH] or d["host"], "os": str(d.get("os", "")),
-                 "admin": bool(d.get("admin")) and d.get("os") == "Darwin"}
-        for w in core.WINDOWS:
-            rules[w] = {"on": bool(d[w]["on"]),
-                        "limit": max(0.0, min(100.0, float(d[w]["limit"])))}
-        out[str(d["host"])] = rules
-    return out
+def _from_form(entry):
+    """(host, Device) from what the admin page sent, with values forced into range."""
+    host, os_name = str(entry["host"]), str(entry.get("os", ""))
+    limits = {w.key: Limit(bool(entry[w.key]["on"]),
+                           max(0.0, min(100.0, float(entry[w.key]["limit"])))) for w in WINDOWS}
+    name = str(entry["name"]).strip()[:MAX_NAME_LENGTH] or entry["host"]
+    admin = bool(entry.get("admin")) and entry.get("os") == "Darwin"  # admins are Macs
+    return host, Device(name, os_name, admin, limits)
 
 
 def _info(data, policy, is_admin, body, session):
@@ -145,11 +144,11 @@ def _setup(data, policy, is_admin, body, session):
     if not admin_id or len(password) < MIN_PASSWORD:
         return 400, {"error": "Enter an ID and a password of at least %d characters." % MIN_PASSWORD}
     salt = secrets.token_hex(16)
-    rules = _default_rules(core.HOST, "Darwin")
-    rules["admin"] = True
+    first = _new_device(core.HOST, "Darwin")
+    first.admin = True
     core.save_policy(data.get("gist_id"), {
         "admin": {"id": admin_id, "salt": salt, "hash": core.hash_password(password, salt)},
-        "margin": DEFAULT_MARGIN, "devices": {core.HOST: rules}})
+        "margin": DEFAULT_MARGIN, "devices": {core.HOST: first.to_dict()}})
     return 200, {"token": _new_session()}
 
 
@@ -163,13 +162,13 @@ def _login(data, policy, is_admin, body, session):
 
 
 def _save(data, policy, is_admin, body, session):
-    devices = _clean(body["devices"])
-    if has_duplicates(d["name"] for d in devices.values()):
+    devices = dict(_from_form(entry) for entry in body["devices"])
+    if has_duplicates(d.name for d in devices.values()):
         return 409, {"error": NAME_TAKEN}
-    if not any(d["admin"] for d in devices.values()):
+    if not any(d.admin for d in devices.values()):
         return 400, {"error": "At least one Mac must stay admin."}
     low, high = MARGIN_RANGE
-    policy["devices"] = devices
+    policy["devices"] = {host: d.to_dict() for host, d in devices.items()}
     policy["margin"] = max(low, min(high, float(body["margin"])))
     core.save_policy(data["gist_id"], policy)
     return 200, {"ok": True}
