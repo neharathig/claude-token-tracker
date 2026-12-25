@@ -236,10 +236,11 @@ def _read_or_empty(path):
         return {}
 
 def _daily_totals(rows, now):
-    """Tokens per UTC day for the last seven days."""
-    daily = {(now - timedelta(days=6 - i)).strftime("%Y-%m-%d"): 0 for i in range(7)}
+    """Tokens per local day for the last seven days, as the dashboard shows them."""
+    today = now.astimezone()
+    daily = {(today - timedelta(days=6 - i)).strftime("%Y-%m-%d"): 0 for i in range(7)}
     for ts, tok in rows:
-        day = ts.strftime("%Y-%m-%d")
+        day = ts.astimezone().strftime("%Y-%m-%d")
         if day in daily:
             daily[day] += tok
     return daily
