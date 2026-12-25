@@ -649,7 +649,7 @@ input:checked + .tog-track:before{transform:translateX(18px);background:#fff}
         <div class="field-desc" style="margin-bottom:12px">Sync via GitHub Gist. Create a Personal Access Token with <code style="background:#21262d;padding:1px 5px;border-radius:3px">gist</code> scope and paste it below.</div>
         <div class="lim-field" style="margin-bottom:16px">
           <label>Personal Access Token</label>
-          <input type="password" id="github-pat" class="lim-in" placeholder="ghp_…" autocomplete="off">
+          <input type="password" id="github-pat" class="lim-in" placeholder="ghp_…" autocomplete="off" oninput="_limDirty=true">
         </div>
         <div id="device-labels-section">
           <div class="field-desc" style="margin-bottom:8px">Device labels (shown in graphs)</div>
@@ -727,7 +727,9 @@ async function refresh(){
   try{
     const [sRes,cRes] = await Promise.all([fetch('/api/state'),fetch('/api/config')]);
     const s = await sRes.json();
-    const c = await cRes.json();
+    let c = await cRes.json();
+    // Don't overwrite settings the user has changed but not saved yet.
+    if(_limDirty) ['warn_at','stop_at','limit_h5','limit_h24','limit_d7','limit_d30','multi_user'].forEach(k => c = {...c, [k]: cfg[k]});
     cfg = c;
 
     const w   = s.windows || {};
@@ -848,8 +850,8 @@ function _renderDeviceLabels(devices, gists, device_names){
 
 function setWarn(v,val=true){ v=parseInt(v); document.getElementById('ws').value=v; document.getElementById('wi').value=v; document.getElementById('warn-disp').textContent=v+'%'; cfg.warn_at=v; if(val)doValidate(); }
 function setStop(v,val=true){ v=parseInt(v); document.getElementById('ss').value=v; document.getElementById('si').value=v; document.getElementById('stop-disp').textContent=v+'%'; cfg.stop_at=v; if(val)doValidate(); }
-function onWarn(v){ setWarn(v); }
-function onStop(v){ setStop(v); }
+function onWarn(v){ _limDirty=true; setWarn(v); }
+function onStop(v){ _limDirty=true; setStop(v); }
 function onLim(k,v){ _limDirty=true; cfg['limit_'+k]=parseInt(v); }
 
 function doValidate(){
