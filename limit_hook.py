@@ -8,6 +8,8 @@ import json, sys, time
 import admin_core as core
 
 NAMES = {"h5": "5-hour", "d7": "weekly"}
+# Built-in commands that stay usable while blocked. Custom commands send work to Claude.
+ALWAYS_ALLOWED = {"/usage", "/status", "/help", "/clear", "/exit", "/quit", "/login", "/logout"}
 
 
 def evaluate(policy, reports, now):
@@ -38,8 +40,8 @@ def main():
     if not data.get("policy"):
         return 0
     core.publish(data)
-    # Slash commands (/usage, /exit, …) stay usable while blocked.
-    if name != "UserPromptSubmit" or event.get("prompt", "").lstrip().startswith("/"):
+    words = event.get("prompt", "").split()
+    if name != "UserPromptSubmit" or (words and words[0] in ALWAYS_ALLOWED):
         return 0
     blocked, warnings = evaluate(data["policy"], data["reports"], time.time())
     if blocked:

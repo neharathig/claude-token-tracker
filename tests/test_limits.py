@@ -109,6 +109,10 @@ class Hook(Base):
         self.assertEqual(self.prompt(0, event="Stop")[0], 0)
         self.assertEqual(self.prompt(0, on=False)[0], 0)
 
+    def test_custom_slash_commands_are_blocked(self):
+        for text in ("/deploy now", "/usage-report", "  /compact"):
+            self.assertEqual(self.prompt(0, text=text)[0], 2, text)
+
     def test_still_blocks_when_github_is_down(self):
         self.prompt(10)
         with mock.patch.object(core, "api", side_effect=OSError):
