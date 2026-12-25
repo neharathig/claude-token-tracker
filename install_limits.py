@@ -7,6 +7,8 @@ Set up limit enforcement on this device (Mac or Windows). Only adds missing entr
 """
 import getpass, json, os, shutil, sys, time
 
+import config_store
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS = os.path.expanduser("~/.claude/settings.json")
 CONFIG = os.path.join(BASE, "config.json")
@@ -45,10 +47,8 @@ def main():
             with open(CONFIG, encoding="utf-8-sig") as f:
                 config = json.load(f)
         if not config.get("github_pat"):
-            config["github_pat"] = getpass.getpass("GitHub token (gist scope): ").strip()
-            config["multi_user"] = True
-            with open(CONFIG, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=2)
+            token = getpass.getpass("GitHub token (gist scope): ").strip()
+            config_store.update(CONFIG, lambda c: c.update(github_pat=token, multi_user=True))
         wanted = [("UserPromptSubmit", "limit_hook.py"), ("Stop", "limit_hook.py"),
                   ("Stop", "hook.py")]  # hook.py feeds the existing graphs
         for event, script in wanted:

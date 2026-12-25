@@ -52,6 +52,8 @@ app.py  ──► merges both files ──► menu bar + dashboard (http://local
 
 ## Key design constraints
 
+**`config.json` has several writers** — change it only through `config_store.update`, which locks, re-reads and replaces the file.
+
 **Two separate state files, no locks** — `state.json` is owned by `hook.py`; `rate_state.json` is owned by `statusline_hook.py`. `app.py` merges them with a dict merge on read. Keeping them separate avoids file-locking races between the two hook processes.
 
 **`limit_h5` is not auto-computed** — The 5h billing window uses a fixed reset time, while `hook.py` uses a rolling window. Dividing them produces an inflated value. Set `limit_h5` once from `/usage` in Claude Code; all other limits are back-calculated automatically from `seven_day_pct`.

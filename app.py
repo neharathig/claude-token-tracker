@@ -21,6 +21,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timezone
 
 import admin_web
+import config_store
 
 import io as _io
 
@@ -85,16 +86,13 @@ def load_config():
     except Exception:
         return DEFAULT_CONFIG.copy()
 
-def save_config(cfg):
-    fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
+def save_config(updates):
+    """Merge `updates` into config.json; keys not given are left as they are."""
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(cfg, f, indent=2)
-        os.replace(tmp, CONFIG_FILE)
+        config_store.update(CONFIG_FILE, lambda cfg: cfg.update(updates))
         _file_cache["config_mtime"] = None  # force reload on next tick
     except Exception:
-        try: os.unlink(tmp)
-        except: pass
+        pass
 
 RATE_FILE = os.path.join(BASE_DIR, "rate_state.json")
 
@@ -1326,7 +1324,8 @@ class Handler(BaseHTTPRequestHandler):
                                   json.dumps({"error": admin_web.NAME_TAKEN}).encode())
                     return
 
-                # Preserve fields managed by hook.py (gists dict)
+                # gists and registry_gist_id belong to hook.py, so they aren't listed
+                # here and save_config leaves them alone.
                 existing = load_config()
                 cfg = {
                     "warn_at":    warn,
@@ -1337,8 +1336,6 @@ class Handler(BaseHTTPRequestHandler):
                     "limit_d30":  int(data.get("limit_d30",  35_000_000)),
                     "github_pat": str(data.get("github_pat", existing.get("github_pat", ""))),
                     "devices":    dict(data.get("devices",   existing.get("devices", {}))),
-                    "gists":            existing.get("gists", {}),          # never overwritten by dashboard
-                    "registry_gist_id": existing.get("registry_gist_id", ""),  # preserved from hook.py
                     "multi_user":       bool(data.get("multi_user", existing.get("multi_user", False))),
                 }
                 save_config(cfg)
@@ -1429,9 +1426,10 @@ class TrackerApp(rumps.App):
         old = config.get("limit_d7") or 0
         if old and abs(limit_d7 - old) / old < 0.01:
             return config
-        config.update(limit_d7=limit_d7, limit_h24=round(limit_d7 / 7),
-                      limit_d30=round(limit_d7 * 30 / 7))
-        save_config(config)
+        limits = {"limit_d7": limit_d7, "limit_h24": round(limit_d7 / 7),
+                  "limit_d30": round(limit_d7 * 30 / 7)}
+        config.update(limits)
+        save_config(limits)  # only these keys: `config` may be out of date by now
         return config
 
     def _tick(self, _):

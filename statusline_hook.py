@@ -7,6 +7,8 @@ where both scripts read-modify-write the same file simultaneously.
 import json, sys, os, tempfile
 from datetime import datetime, timezone
 
+import config_store
+
 BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
 RATE_FILE  = os.path.join(BASE_DIR, "rate_state.json")   # this script owns this file
 import socket as _socket
@@ -133,21 +135,11 @@ def main():
 
     # Auto-update config.json with computed limits so the dashboard stays accurate
     if computed:
-        CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
         try:
-            with open(CONFIG_FILE) as f:
-                config = json.load(f)
+            config_store.update(os.path.join(BASE_DIR, "config.json"),
+                                lambda config: config.update(computed))
         except Exception:
-            config = {}
-        config.update(computed)
-        fd2, tmp2 = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
-        try:
-            with os.fdopen(fd2, "w") as f:
-                json.dump(config, f, indent=2)
-            os.replace(tmp2, CONFIG_FILE)
-        except Exception:
-            try: os.unlink(tmp2)
-            except: pass
+            pass
 
     # Atomic write to rate_state.json
     fd, tmp = tempfile.mkstemp(dir=BASE_DIR, suffix=".tmp")
