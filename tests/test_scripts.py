@@ -61,6 +61,24 @@ class DashboardBehaviour(unittest.TestCase):
             done = subprocess.run(["node", path], capture_output=True, text=True, check=True)
         self.assertEqual(done.stdout.strip().splitlines()[-1], '[33,33,77,999,"new"]')
 
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_device_names_are_not_run_as_html(self):
+        script = re.findall(r"<script>(.*?)</script>", app.SETTINGS_HTML, re.S)[0]
+        check = """
+const bad = '<img src=x onerror="alert(1)">';
+_renderDeviceLabels({[bad]: bad}, {[bad]: 'id'}, {});
+_renderLegend('g-legend1', [bad, 'Neha']);
+console.log(JSON.stringify([els['device-labels-inputs'].innerHTML, els['g-legend1'].innerHTML]));
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "s.js")
+            with open(path, "w", encoding="utf-8") as out:
+                out.write(BROWSER + script + check)
+            done = subprocess.run(["node", path], capture_output=True, text=True, check=True)
+        html = done.stdout.strip().splitlines()[-1]
+        self.assertNotIn("<img", html)
+        self.assertIn("Neha", html)
+
 
 if __name__ == "__main__":
     unittest.main()

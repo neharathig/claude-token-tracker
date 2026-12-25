@@ -707,6 +707,8 @@ function updateFavicon(pct, cl){
   document.getElementById('favicon').href = 'data:image/svg+xml,' + encodeURIComponent(svg);
 }
 
+// Device names come from config and synced gists: escape them before using innerHTML.
+const esc  = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const fmt  = n => n != null ? Number(n).toLocaleString() : '—';
 const fmtK = n => (n == null || isNaN(n)) ? '—' : n >= 1000000 ? (n/1000000).toFixed(1)+'M' : n >= 1000 ? (n/1000).toFixed(0)+'K' : String(n);
 const cls  = (p,w,s) => p>=s?'danger':p>=w?'warn':'safe';
@@ -841,8 +843,8 @@ function _renderDeviceLabels(devices, gists, device_names){
   container.innerHTML = [...allHosts].map(h => {
     const label = devices[h] || device_names[h] || h;
     return `<div class="lim-field">
-      <label>${label}</label>
-      <input class="lim-in device-label-in" data-host="${h}" value="${label}" placeholder="${h}" oninput="_limDirty=true">
+      <label>${esc(label)}</label>
+      <input class="lim-in device-label-in" data-host="${esc(h)}" value="${esc(label)}" placeholder="${esc(h)}" oninput="_limDirty=true">
     </div>`;
   }).join('');
 }
@@ -1122,7 +1124,7 @@ function _renderLegend(id, devices, withTotal){
   if(devices.length <= 1){ el.innerHTML = ''; return; }
   el.innerHTML = devices.map((dev, i) =>
     `<span style="display:inline-flex;align-items:center;gap:4px;font-size:.58rem;color:#8b949e">` +
-    `<span style="width:7px;height:7px;border-radius:50%;background:${DEVICE_COLORS[i%DEVICE_COLORS.length]};flex-shrink:0"></span>${dev}</span>`
+    `<span style="width:7px;height:7px;border-radius:50%;background:${DEVICE_COLORS[i%DEVICE_COLORS.length]};flex-shrink:0"></span>${esc(dev)}</span>`
   ).join('') + (withTotal
     ? `<span style="display:inline-flex;align-items:center;gap:4px;font-size:.58rem;color:#8b949e">` +
       `<span style="width:7px;height:7px;border-radius:50%;background:${TOTAL_COLOR};flex-shrink:0"></span>Total</span>`
@@ -1157,7 +1159,7 @@ function _attachMultiHover(){
         valEl.innerHTML = devices.map((dev,di) => {
           const tok = dayData[dev]||0;
           if(!tok) return '';
-          return `<span style="color:${DEVICE_COLORS[di%DEVICE_COLORS.length]}">${dev}: ${_fmtM(tok)}</span>`;
+          return `<span style="color:${DEVICE_COLORS[di%DEVICE_COLORS.length]}">${esc(dev)}: ${_fmtM(tok)}</span>`;
         }).filter(Boolean).join(' · ') + (total ? ` <span style="color:#8b949e">(${_fmtM(total)} total)</span>` : '');
       } else {
         const pct = dailyAlloc ? total/dailyAlloc*100 : 0;
@@ -1202,7 +1204,7 @@ function _attachMultiHover(){
           let cum = 0;
           for(const dk of pastKeys){ cum += (device_buckets[dk]||{})[dev]||0; if(dk===bestDay) break; }
           const pct = limit_d7 ? cum*hoverScale/limit_d7*100 : 0;
-          return `<span style="color:${DEVICE_COLORS[di%DEVICE_COLORS.length]}">${dev}: ${_fmtM(cum*hoverScale)} (${pct.toFixed(1)}%)</span>`;
+          return `<span style="color:${DEVICE_COLORS[di%DEVICE_COLORS.length]}">${esc(dev)}: ${_fmtM(cum*hoverScale)} (${pct.toFixed(1)}%)</span>`;
         }).join(' · ');
         let cumAll = 0;
         for(const dk of pastKeys){ cumAll += Object.values(device_buckets[dk]||{}).reduce((a,v)=>a+v,0); if(dk===bestDay) break; }
