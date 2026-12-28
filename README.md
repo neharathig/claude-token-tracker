@@ -1,12 +1,37 @@
+<div align="center">
+
 # Claude Token Tracker
 
-A macOS menu bar app that tracks your Claude Code token usage in real time — with a live activity ring icon, colour-coded warnings, a web dashboard, and optional **multi-device sync** so you can see usage across all your machines in one place.
+**See your Claude Code limits before you hit them.**
 
-![Safe](https://img.shields.io/badge/status-safe-3fb950) ![Warning](https://img.shields.io/badge/status-warning-d29922) ![Danger](https://img.shields.io/badge/status-danger-f85149)
+A live menu bar ring, a clean web dashboard and per-device limits for shared accounts.
 
-![Ring states](ring_preview.png)
+![macOS](https://img.shields.io/badge/macOS-menu%20bar-0d1117?style=flat-square&logo=apple)
+![Windows](https://img.shields.io/badge/Windows-device%20limits-0d1117?style=flat-square)
+![Python](https://img.shields.io/badge/python-3.9%2B-0d1117?style=flat-square&logo=python&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-0d1117?style=flat-square)
 
-![Dashboard screenshot](screenshot.png)
+[Quick start](#quick-start) · [Features](#what-it-does) · [Device limits](#device-limits) · [Multi-device sync](#multi-device-sync)
+
+<br />
+
+<img src="screenshot.png" alt="Dashboard with 5-hour usage, all windows and per-device 7-day graphs" width="660" />
+
+<sub>Screenshots use demo data.</sub>
+
+</div>
+
+---
+
+## At a glance
+
+### Menu bar ring
+
+<img src="ring_preview.png" alt="Menu bar ring in safe, warning and stop states" width="100%" />
+
+### Admin panel
+
+<p align="center"><img src="admin_screenshot.png" alt="Admin panel setting 5-hour and weekly limits per device" width="660" /></p>
 
 ---
 
@@ -19,7 +44,9 @@ python3 -m venv .venv && .venv/bin/pip install rumps Pillow
 bash install.sh
 ```
 
-That's it — the menu bar app launches automatically and starts tracking. Open **http://localhost:8765** to see the dashboard.
+Or double-click `Install.command`, which does the same and also sets up [device limits](#device-limits) (it asks for a GitHub token).
+
+With `install.sh`, the menu bar app launches automatically and starts tracking. Open **http://localhost:8765** to see the dashboard.
 
 > First time? Run `/usage` in a Claude Code session to find your token limits, then paste them into the dashboard's Window Limits section.
 
@@ -38,16 +65,17 @@ I kept hitting Claude Code rate limits mid-session with no warning — Claude wo
 - **Menu bar ring icon** — fills as you consume your 5-hour token budget. White when safe, warm yellow at your warning threshold, red when over your stop threshold.
 - **Live percentages** — reads official rate-limit data directly from Claude Code's status feed on every prompt, so the number is always current.
 - **Web dashboard** at `http://localhost:8765` — shows all four windows (5h, 24h, 7d, 30d) with used / limit counts, a reset countdown for the 5-hour window, and the day number within your 7-day billing cycle.
-- **7-day graphs** — two side-by-side charts: a daily usage curve showing how heavy each individual day was, and a cumulative burn curve that climbs toward the 7-day limit so you can see your burn pace at a glance. Hover either chart for per-day details.
+- **7-day graphs** — two side-by-side charts: daily usage bars showing how heavy each day was, stacked by device, and a cumulative burn curve that climbs toward the 7-day limit so you can see your burn pace at a glance. Hover either chart for per-day details.
 - **Auto-calibrating limits** — the 7-day, 24-hour, and 30-day limits are back-calculated from Anthropic's official percentage and your actual token counts, so they stay accurate without manual configuration.
 - **Threshold alerts** — macOS notifications + sound when you cross your warning or stop thresholds.
 - **Multi-device sync** *(optional)* — aggregate token usage from multiple machines into one dashboard using GitHub Gists as a lightweight sync layer.
+- **Device limits** *(optional)* — an admin Mac caps each machine's share of the account's 5-hour and weekly limits; a device that reaches its cap has new prompts blocked.
 
 ---
 
 ## Requirements
 
-- macOS (menu bar app — does not run on Linux or Windows)
+- macOS for the menu bar app and dashboard. Windows is supported for [device limits](#device-limits) only; Linux is not supported.
 - Python 3.9+ (3.15 recommended)
 - [Claude Code](https://claude.ai/code) CLI installed and authenticated
 
@@ -77,7 +105,7 @@ bash install.sh
 
 The installer:
 - Registers the **Stop hook** in `~/.claude/settings.json` so `hook.py` fires after every Claude response
-- Creates and loads a **LaunchAgent** (`~/Library/LaunchAgents/com.saurav.claudetracker.plist`) so the menu bar app starts automatically on login
+- Creates and loads a **LaunchAgent** (`~/Library/LaunchAgents/com.<username>.claudetracker.plist`) so the menu bar app starts automatically on login
 
 ### 4. Register the status line hook
 
@@ -125,7 +153,8 @@ app.py  ──► merges both files ──► menu bar + dashboard
 |------|---------|--------|----------|
 | `statusline_hook.py` | Every prompt (statusLine) | `rate_state.json` | Official 5h %, 7d %, reset timestamps, computed limits |
 | `hook.py` | Every Stop event | `state.json`, `state_<hostname>.json` | Rolling token counts for all 4 windows, per-day buckets for 7-day graphs, file parse cache |
-| `app.py` | Runs continuously | — | Menu bar icon, web dashboard on port 8765 |
+| `limit_hook.py` | UserPromptSubmit and Stop (device limits only) | `limits_cache.json`, `usage_cache.json`, `device_id` | Enforces this device's limit and reports its usage |
+| `app.py` | Runs continuously | `config.json` | Menu bar icon, web dashboard on port 8765 |
 
 In multi-device mode, `hook.py` additionally pushes `state_<hostname>.json` to a private GitHub Gist and registers the device in a shared registry Gist. `app.py` fetches all remote Gists in the background and merges them into the dashboard graphs.
 
@@ -139,10 +168,11 @@ Open **http://localhost:8765** or click **⚡ Open Dashboard** in the menu bar.
 |---------|--------------|
 | Primary card | 5-hour usage %, token count, reset countdown, status badge |
 | All Windows | 5h · 24h · 7d · 30d bars with used / limit and sub-labels (reset time, day number) |
-| Daily Usage graph | Smooth area curve — each day's token count for the past 7 days; hover for per-day breakdown |
+| Daily Usage graph | Bars for each day of the current 7-day window, stacked by device; hover for per-day breakdown |
 | 7-Day Burn graph | Cumulative line curve climbing toward the 7-day limit; y-axis shows 0–100% of budget; hover for running total |
 | Thresholds | Sliders to set your warning and stop percentages |
 | Window Limits | Auto-populated from Anthropic's data; override manually if needed |
+| 🔐 Admin (top right) | Per-device limits — see [Device limits](#device-limits). macOS only |
 
 ---
 
@@ -172,7 +202,7 @@ The app supports aggregating token usage across multiple machines into a single 
 
 ### How it works
 
-Each device pushes its own `state.json` to a **private GitHub Gist** after every Claude Stop event. A shared **registry Gist** maps hostnames to their individual Gist IDs. The dashboard on any device fetches all other devices' Gists in the background (every 5 minutes) and merges them into the graph.
+Each device pushes its own `state_<hostname>.json` to a **private GitHub Gist** after every Claude Stop event. A shared **registry Gist** maps hostnames to their individual Gist IDs. The dashboard on any device fetches all other devices' Gists in the background (every 5 minutes) and merges them into the graph.
 
 ```
 Device A (Work Mac)       Device B (Home Mac)
@@ -205,9 +235,11 @@ The app uses your machine's hostname by default. To give it a friendlier name (e
 
 ```json
 "devices": {
-  "Sauravs-MacBook-Pro.local": "Work Mac"
+  "My-MacBook-Pro.local": "Work Mac"
 }
 ```
+
+Each device needs a different label; saving a duplicate is rejected.
 
 **Step 4 — Repeat on each device**
 
@@ -223,6 +255,39 @@ Once all devices are registered, the dashboard on any machine shows stacked usag
 
 ---
 
+## Device limits
+
+Share one Claude account across machines without one of them using it all up. Each limit is a percentage of the **whole account's** 5-hour or weekly allowance.
+
+### Setup
+
+All devices must use the same GitHub token (`gist` scope).
+
+- **Mac:** double-click `Install.command`.
+- **Windows:** install Python, then double-click `Install.bat`. This sets up the hooks only, with no menu bar app or dashboard.
+
+Both ask for the token if `config.json` has none, then you restart Claude Code. They add missing entries to `~/.claude/settings.json` (backing it up first) and keep an existing `statusLine`. Limits depend on the percentages `statusline_hook.py` records, so if you already have your own status line, this device contributes none.
+
+To remove the limit hook: `python3 install_limits.py --remove`.
+
+### Managing limits
+
+1. On a Mac, open the dashboard and click **🔐 Admin**.
+2. The first time, create an admin ID and password (8+ characters). That Mac becomes the first admin; more Macs can be made admins from the panel.
+3. Turn on the 5-hour or weekly limit for a device, set its percentage (default 30), and click **Save limits**. Limits are off until you turn them on.
+
+The admin session lasts 30 minutes. If another admin saved in the meantime, you are asked to refresh instead of overwriting their change.
+
+### What a limited device sees
+
+- Within the warning margin (default 5 percentage points) of a limit: a warning asking to save work.
+- At the limit: new prompts are blocked until the window resets or an admin raises the limit. `/usage`, `/status`, `/help`, `/clear`, `/exit`, `/quit`, `/login` and `/logout` still work.
+- If GitHub is unreachable, the last downloaded limits apply. If the check itself fails, the prompt goes through.
+
+> **Limitations:** per-device usage is an estimate — the official account percentage split in proportion to the tokens each device reported. Enforcement is cooperative: anyone who controls a device can remove the hook, and anyone holding the token can edit the gist directly, bypassing the admin password.
+
+---
+
 ## Finding your limits
 
 Run `/usage` inside a Claude Code session when you are at a known usage level. The output shows your current 5-hour and 7-day percentages and token counts, from which you can calculate the limits and enter them in the dashboard settings.
@@ -233,25 +298,36 @@ Run `/usage` inside a Claude Code session when you are at a known usage level. T
 
 ```
 claude-token-tracker/
-├── app.py               # Menu bar app + web dashboard (runs continuously)
-├── hook.py              # Stop hook — scans JSONL files, writes state.json
-├── statusline_hook.py   # statusLine hook — reads official %, writes rate_state.json
-├── install.sh           # One-time setup script
-├── config.json          # User settings (auto-updated with computed limits)
-├── state.json           # Token window counts + file parse cache (written by hook.py)
-├── rate_state.json      # Official rate-limit data (written by statusline_hook.py)
-├── hook_captures/       # Raw hook JSON captures for debugging
-│   ├── post_tool.jsonl
-│   └── stop.jsonl
-├── hook_debug.log       # hook.py debug log (auto-truncated at 500 KB)
-├── _icon_a.png          # Ping-pong icon slots for atomic menu bar updates
-└── _icon_b.png
+├── app.py               # Menu bar app (runs continuously)
+├── dashboard_server.py  # Web server on port 8765
+├── dashboard.html       # Dashboard page
+├── ring_icon.py         # Menu bar ring
+├── tracker_data.py      # Paths, defaults, config and state reading
+├── config_store.py      # Locked, atomic config.json updates
+├── remote_devices.py    # Other devices' usage, from their gists
+├── gist_client.py       # GitHub Gist API
+├── hook.py              # Stop hook — scans JSONL files, writes state
+├── statusline_hook.py   # statusLine hook — writes rate_state.json
+├── limit_hook.py        # Device limit warnings and blocking
+├── limits.py            # Window, Limit and Device types
+├── admin_core.py        # Limit policy, usage reports, admin password
+├── admin_web.py         # /admin/* routes
+├── admin_card.html      # Admin panel
+├── install.sh           # macOS tracker setup
+├── install_limits.py    # Device limit setup
+├── Install.command      # Double-click setup (Mac)
+├── Install.bat          # Double-click setup (Windows)
+└── tests/
 ```
 
-In multi-device mode, `hook.py` also creates a device-specific state file:
+Runtime files (`config.json`, `state*.json`, `rate_state.json`, `limits_cache.json`, `usage_cache.json`, `device_id`, `hook_debug.log`) are created alongside them.
 
-```
-state_<hostname>.json    # Per-device state file pushed to GitHub Gist
+---
+
+## Tests
+
+```bash
+.venv/bin/python3 -m unittest discover -s tests -t .
 ```
 
 ---
@@ -264,7 +340,7 @@ state_<hostname>.json    # Per-device state file pushed to GitHub Gist
 # If it fails:
 .venv/bin/pip install Pillow
 ```
-Then restart: `launchctl unload ~/Library/LaunchAgents/com.saurav.claudetracker.plist && launchctl load ~/Library/LaunchAgents/com.saurav.claudetracker.plist`
+Then restart: `launchctl unload ~/Library/LaunchAgents/com.$(id -un).claudetracker.plist && launchctl load ~/Library/LaunchAgents/com.$(id -un).claudetracker.plist`
 
 **Percentage not updating**
 Check that `statusline.sh` points to the correct path and is executable:
@@ -279,14 +355,14 @@ bash ~/.claude/statusline.sh < /dev/null
 **App not starting on login**
 ```bash
 launchctl list | grep claudetracker
-launchctl load ~/Library/LaunchAgents/com.saurav.claudetracker.plist
+launchctl load ~/Library/LaunchAgents/com.$(id -un).claudetracker.plist
 ```
 
 ---
 
 ## Security note
 
-`app.py` binds an HTTP server to `localhost:8765` with no authentication. Any process running on your machine — including JavaScript in an open browser tab — can call endpoints like `/api/quit` or `/api/reset`. This is acceptable for a local personal tool but worth being aware of. Do not expose port 8765 beyond localhost.
+The dashboard listens on `localhost:8765` and rejects requests from other websites (Origin and Host checks). There is no login for the dashboard itself, so any process on your machine can call it, including `/api/config`, which returns your GitHub token. Only the admin panel needs a password. Do not expose port 8765 beyond localhost.
 
 ---
 
@@ -324,7 +400,7 @@ MIT
 
 This is a personal tool that grew into something shareable. If you use it, hit a bug, or have an idea — open an issue or reach out directly. Especially interested in:
 
-- Support for other platforms (Linux, Windows)
+- Support for other platforms (Linux, and the full app on Windows)
 - Ideas for additional windows or alert types
 - Anything that felt confusing to set up
 
